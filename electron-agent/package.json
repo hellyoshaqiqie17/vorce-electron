@@ -1,6 +1,6 @@
 {
   "name": "vlinked-electron-agent",
-  "version": "1.0.39",
+  "version": "1.0.40",
   "description": "Vlinked desktop monitoring agent. Authenticates with Firebase, exposes a local monitoring API, and writes desktop device/metrics data to Firestore.",
   "main": "main.js",
   "private": true,
@@ -24,6 +24,7 @@
   },
   "build": {
     "appId": "com.vlinked.vlinked",
+    "afterSign": "build/notarize.js",
     "asarUnpack": [
       "**/node_modules/wifi-native/**/*",
       "**/service/**/*"
@@ -67,9 +68,7 @@
         "NSLocationUsageDescription": "Aplikasi memerlukan izin lokasi untuk mendeteksi nama Wi-Fi (SSID) yang terhubung demi validasi kehadiran.",
         "NSLocationWhenInUseUsageDescription": "Aplikasi memerlukan izin lokasi untuk mendeteksi nama Wi-Fi (SSID) yang terhubung demi validasi kehadiran."
       },
-      "notarize": {
-        "teamId": "TK5W5C4S89"
-      }
+      "notarize": false
     },
     "linux": {
       "target": [
