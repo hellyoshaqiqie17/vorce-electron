@@ -114,10 +114,24 @@ jobs:
           APPLE_TEAM_ID: TK5W5C4S89
         run: |
           if [ -n "${SIGNING_KEYCHAIN:-}" ]; then
-            CSC_NAME="TK5W5C4S89" npm run build:mac
+            if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+              if NOTARY_OUT=$(xcrun notarytool history --apple-id "$APPLE_ID" --password "$APPLE_APP_SPECIFIC_PASSWORD" --team-id "$APPLE_TEAM_ID" 2>&1); then
+                echo "✅ notarytool pre-flight succeeded — running signed & notarized macOS build"
+                DEBUG="electron-notarize*" CSC_NAME="TK5W5C4S89" npm run build:mac
+              else
+                echo "⚠️ notarytool pre-flight failed:"
+                echo "$NOTARY_OUT"
+                NOTARY_SUMMARY=$(echo "$NOTARY_OUT" | tr '\r\n' ' ' | head -c 300)
+                echo "::warning::Apple notarytool pre-flight failed ($NOTARY_SUMMARY). Continuing with Developer ID signed build (-c.mac.notarize=false)."
+                env -u APPLE_ID -u APPLE_APP_SPECIFIC_PASSWORD -u APPLE_TEAM_ID CSC_NAME="TK5W5C4S89" npm run build:mac -- -c.mac.notarize=false
+              fi
+            else
+              echo "::warning::APPLE_ID or APPLE_ID_PASSWORD secret is empty. Building Developer ID signed macOS app without notarization."
+              env -u APPLE_ID -u APPLE_APP_SPECIFIC_PASSWORD -u APPLE_TEAM_ID CSC_NAME="TK5W5C4S89" npm run build:mac -- -c.mac.notarize=false
+            fi
           else
             echo "::warning::No APPLE_CERTIFICATE_BASE64 configured - building unsigned macOS app"
-            CSC_IDENTITY_AUTO_DISCOVERY=false npm run build:mac -- -c.mac.notarize=false
+            env -u APPLE_ID -u APPLE_APP_SPECIFIC_PASSWORD -u APPLE_TEAM_ID CSC_IDENTITY_AUTO_DISCOVERY=false npm run build:mac -- -c.mac.notarize=false
           fi
 
       - name: Cleanup temporary macOS keychain
