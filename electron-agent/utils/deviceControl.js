@@ -1,60 +1,121 @@
 "use strict";
 
-const { exec } = require("child_process");
+const childProcess = require("child_process");
+const fs = require("fs");
 const os = require("os");
 const { make } = require("./logger");
 
 const log = make("deviceControl");
+
+const CG_SESSION_PATH =
+  "/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession";
+
+function tryLoadWifiNative() {
+  try {
+    return require("wifi-native");
+  } catch (_) {
+    try {
+      return require("../native");
+    } catch (_) {
+      return null;
+    }
+  }
+}
+
+function lockMacFallbackViaSystemEventsAndSleep() {
+  // Layer 3: AppleScript keystroke Ctrl+Cmd+Q via System Events (uses Automation/Accessibility)
+  const cmdKeystroke =
+    "osascript -e 'tell application \"System Events\" to keystroke \"q\" using {control down, command down}'";
+  childProcess.exec(cmdKeystroke, { timeout: 4000 }, (err) => {
+    if (!err) {
+      log.info("macOS screen locked via System Events keystroke Ctrl+Cmd+Q");
+      return;
+    }
+    log.warn("System Events keystroke Ctrl+Cmd+Q failed, trying key code 12...", {
+      err: err.message,
+    });
+
+    const cmdKeyCode =
+      "osascript -e 'tell application \"System Events\" to key code 12 using {control down, command down}'";
+    childProcess.exec(cmdKeyCode, { timeout: 4000 }, (err2) => {
+      if (!err2) {
+        log.info("macOS screen locked via System Events key code 12");
+        return;
+      }
+      log.warn("AppleScript lock shortcut failed, falling back to screensaver/displaysleep", {
+        err: err2.message,
+      });
+
+      // Layer 4: Last resort display sleep / screensaver
+      childProcess.exec(
+        "open -a ScreenSaverEngine || pmset displaysleepnow",
+        { timeout: 4000 },
+        (err3) => {
+          if (err3) {
+            log.error("All macOS screen lock fallbacks failed", { err: err3.message });
+          } else {
+            log.info("macOS last-resort screensaver/displaysleep executed");
+          }
+        }
+      );
+    });
+  });
+}
 
 function lockWorkstation() {
   const platform = os.platform();
   log.info("Attempting to lock device workstation...", { platform });
 
   if (platform === "win32") {
-    exec("rundll32.exe user32.dll,LockWorkStation", (err) => {
+    childProcess.exec("rundll32.exe user32.dll,LockWorkStation", (err) => {
       if (err) log.error("Failed to lock Windows workstation", { err: err.message });
     });
-  } else if (platform === "darwin") {
-    // macOS lock screen session:
-    // 1. pmset displaysleepnow (locks screen if password is set to "immediately" in System Settings)
-    // 2. open -a ScreenSaverEngine (starts screen saver, locks if password is "immediately")
-    exec("pmset displaysleepnow || open -a ScreenSaverEngine", (err) => {
-      if (err) {
-        log.warn("Standard macOS lock failed, trying AppleScript keystroke...", { err: err.message });
-        
-        // Before running AppleScript, check Accessibility permission
-        const { systemPreferences, dialog, shell } = require("electron");
-        const hasAccess = systemPreferences.isTrustedAccessibilityClient(false);
-        
-        if (!hasAccess) {
-          log.warn("Accessibility permission is missing for locking screen via keystroke.");
-          // Prompt user to enable Accessibility
-          dialog.showMessageBox({
-            type: "warning",
-            title: "Izin Aksesibilitas Diperlukan",
-            message: "Vlinked memerlukan izin Aksesibilitas untuk mengunci layar Mac Anda.",
-            detail: "Silakan aktifkan izin untuk Vlinked di System Settings > Privacy & Security > Accessibility agar penguncian layar dapat berfungsi.",
-            buttons: ["Buka System Settings", "Batal"],
-            defaultId: 0,
-            cancelId: 1,
-          }).then(({ response }) => {
-            if (response === 0) {
-              shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
-            }
-          });
-        } else {
-          exec("osascript -e 'tell application \"System Events\" to keystroke \"q\" using {control down, command down}'", (err2) => {
-            if (err2) log.error("Failed to lock macOS screen via keystroke", { err: err2.message });
-          });
-        }
-      }
-    });
-  } else {
-    // Linux generic lock screen
-    exec("xdg-screensaver lock || gnome-screensaver-command -l", (err) => {
-      if (err) log.error("Failed to lock Linux workstation", { err: err.message });
-    });
+    return;
   }
+
+  if (platform === "darwin") {
+    // Layer 1 (Primary): Native CoreLogin SACLockScreenImmediate via wifi_native.node
+    try {
+      const nativeMod = tryLoadWifiNative();
+      if (nativeMod && typeof nativeMod.lockScreen === "function" && nativeMod.lockScreen() === true) {
+        log.info("macOS screen locked immediately via native SACLockScreenImmediate");
+        return;
+      }
+      log.warn("Native macOS lockScreen unavailable or returned false, trying CGSession fallback...");
+    } catch (nativeErr) {
+      log.warn("Native macOS lockScreen threw, trying CGSession fallback...", {
+        err: nativeErr.message,
+      });
+    }
+
+    // Layer 2 (Fallback 1): CGSession -suspend binary (available on older/supported macOS versions)
+    try {
+      if (fs.existsSync(CG_SESSION_PATH)) {
+        childProcess.execFile(CG_SESSION_PATH, ["-suspend"], { timeout: 4000 }, (cgErr) => {
+          if (!cgErr) {
+            log.info("macOS screen locked via CGSession -suspend");
+            return;
+          }
+          log.warn("CGSession -suspend failed, trying AppleScript fallback...", {
+            err: cgErr.message,
+          });
+          lockMacFallbackViaSystemEventsAndSleep();
+        });
+        return;
+      }
+    } catch (fsErr) {
+      log.warn("CGSession check failed", { err: fsErr.message });
+    }
+
+    // Layers 3 & 4
+    lockMacFallbackViaSystemEventsAndSleep();
+    return;
+  }
+
+  // Linux generic lock screen
+  childProcess.exec("xdg-screensaver lock || gnome-screensaver-command -l", (err) => {
+    if (err) log.error("Failed to lock Linux workstation", { err: err.message });
+  });
 }
 
 function shutdownDevice() {
@@ -62,41 +123,47 @@ function shutdownDevice() {
   log.warn("Attempting to shutdown device...", { platform });
 
   if (platform === "win32") {
-    exec("shutdown /s /f /t 0", (err) => {
+    childProcess.exec("shutdown /s /f /t 0", (err) => {
       if (err) log.error("Failed to shut down Windows device", { err: err.message });
     });
   } else if (platform === "darwin") {
     // macOS shutdown:
     // 1. AppleScript tell System Events (requires Automation permission for System Events)
-    exec("osascript -e 'tell application \"System Events\" to shut down'", (err) => {
+    childProcess.exec("osascript -e 'tell application \"System Events\" to shut down'", (err) => {
       if (err) {
         log.warn("AppleScript System Events shutdown failed, trying Finder...", { err: err.message });
-        
-        exec("osascript -e 'tell application \"Finder\" to shut down'", (err2) => {
+
+        childProcess.exec("osascript -e 'tell application \"Finder\" to shut down'", (err2) => {
           if (err2) {
             log.error("AppleScript Finder shutdown also failed", { err: err2.message });
-            
+
             const errMsg = (err.message || "") + " " + (err2.message || "");
-            const isPermissionError = errMsg.includes("-1743") || errMsg.includes("authorized") || errMsg.includes("allow");
-            
+            const isPermissionError =
+              errMsg.includes("-1743") || errMsg.includes("authorized") || errMsg.includes("allow");
+
             if (isPermissionError) {
               const { dialog, shell } = require("electron");
-              dialog.showMessageBox({
-                type: "warning",
-                title: "Izin Otomatisasi Diperlukan",
-                message: "Vlinked memerlukan izin Otomatisasi (Automation) untuk mematikan komputer.",
-                detail: "Silakan aktifkan izin Otomatisasi untuk Vlinked di System Settings > Privacy & Security > Automation agar fitur shutdown dapat digunakan.",
-                buttons: ["Buka System Settings", "Batal"],
-                defaultId: 0,
-                cancelId: 1,
-              }).then(({ response }) => {
-                if (response === 0) {
-                  shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation");
-                }
-              });
+              dialog
+                .showMessageBox({
+                  type: "warning",
+                  title: "Izin Otomatisasi Diperlukan",
+                  message: "Vlinked memerlukan izin Otomatisasi (Automation) untuk mematikan komputer.",
+                  detail:
+                    "Silakan aktifkan izin Otomatisasi untuk Vlinked di System Settings > Privacy & Security > Automation agar fitur shutdown dapat digunakan.",
+                  buttons: ["Buka System Settings", "Batal"],
+                  defaultId: 0,
+                  cancelId: 1,
+                })
+                .then(({ response }) => {
+                  if (response === 0) {
+                    shell.openExternal(
+                      "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
+                    );
+                  }
+                });
             } else {
               // Try standard shutdown (requires root/sudo privileges)
-              exec("shutdown -h now", (err3) => {
+              childProcess.exec("shutdown -h now", (err3) => {
                 if (err3) log.error("Failed to shut down macOS device", { err: err3.message });
               });
             }
@@ -106,7 +173,7 @@ function shutdownDevice() {
     });
   } else {
     // Linux standard shutdown
-    exec("shutdown -h now || poweroff", (err) => {
+    childProcess.exec("shutdown -h now || poweroff", (err) => {
       if (err) log.error("Failed to shut down Linux device", { err: err.message });
     });
   }
@@ -120,15 +187,20 @@ function changeUserPasswordAndLock(newPassword) {
     const safePassword = String(newPassword).replace(/"/g, '""');
     const username = process.env.USERNAME || "%USERNAME%";
     const cmd = `net user "${username}" "${safePassword}"`;
-    
-    exec(cmd, (err, stdout, stderr) => {
+
+    childProcess.exec(cmd, (err, _stdout, stderr) => {
       if (err) {
-        log.warn("Standard net user failed, trying powershell ADSI password update...", { err: err.message, stderr });
+        log.warn("Standard net user failed, trying powershell ADSI password update...", {
+          err: err.message,
+          stderr,
+        });
         const safePsPassword = String(newPassword).replace(/'/g, "''");
         const psCmd = `powershell -Command "$u = [ADSI]'WinNT://$env:COMPUTERNAME/$env:USERNAME,user'; $u.SetPassword('${safePsPassword}'); $u.SetInfo()"`;
-        exec(psCmd, (err2) => {
+        childProcess.exec(psCmd, (err2) => {
           if (err2) {
-            log.error("Failed to change Windows user password via ADSI fallback", { err: err2.message });
+            log.error("Failed to change Windows user password via ADSI fallback", {
+              err: err2.message,
+            });
           } else {
             log.info("Successfully updated Windows user password via ADSI fallback");
           }
@@ -143,8 +215,8 @@ function changeUserPasswordAndLock(newPassword) {
     const safePassword = String(newPassword).replace(/"/g, '\\"');
     const username = process.env.USER || "user";
     const cmd = `dscl . -passwd "/Users/${username}" "${safePassword}" || sysadminctl -resetPasswordFor "${username}" -newPassword "${safePassword}"`;
-    
-    exec(cmd, (err, stdout, stderr) => {
+
+    childProcess.exec(cmd, (err, _stdout, stderr) => {
       if (err) {
         log.error("Failed to change macOS user password", { err: err.message, stderr });
       } else {
@@ -162,5 +234,3 @@ module.exports = {
   shutdownDevice,
   changeUserPasswordAndLock,
 };
-
-

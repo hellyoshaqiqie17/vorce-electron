@@ -55,26 +55,68 @@ if (!gotTheLock) {
   });
 }
 
-// Kill any process using a specific port (Windows & macOS/Linux)
+// Kill any process LISTENING on a specific port (excluding PID 0 and current process)
 function killProcessOnPort(port) {
   return new Promise((resolve) => {
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum <= 0) {
+      resolve();
+      return;
+    }
+
     if (process.platform === "win32") {
-      exec(`for /f "tokens=5" %a in ('netstat -ano ^| findstr :${port}') do taskkill /PID %a /F`, (err) => {
-        if (err) {
-          log.info(`no process found using port ${port} or could not kill`);
-        } else {
-          log.info(`killed process using port ${port}`);
+      exec("netstat -ano -p TCP", { timeout: 3000 }, (err, stdout) => {
+        if (err || !stdout) {
+          resolve();
+          return;
         }
-        resolve();
+        const pids = new Set();
+        const portSuffix = `:${portNum}`;
+        for (const rawLine of stdout.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line.toUpperCase().startsWith("TCP")) continue;
+          const parts = line.split(/\s+/);
+          // Columns: Proto, Local Address, Foreign Address, State, PID
+          if (parts.length < 5) continue;
+          const localAddr = parts[1];
+          const state = parts[3].toUpperCase();
+          const pid = Number(parts[4]);
+          if (state === "LISTENING" && localAddr.endsWith(portSuffix) && Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+            pids.add(pid);
+          }
+        }
+        if (pids.size === 0) {
+          resolve();
+          return;
+        }
+        let pending = pids.size;
+        for (const pid of pids) {
+          exec(`taskkill /PID ${pid} /F`, { timeout: 3000 }, (killErr) => {
+            if (killErr) {
+              log.info(`Could not kill PID ${pid} on port ${portNum}`, { err: killErr.message });
+            } else {
+              log.info(`Killed stale listener PID ${pid} on port ${portNum}`);
+            }
+            pending -= 1;
+            if (pending === 0) resolve();
+          });
+        }
       });
     } else {
-      exec(`lsof -t -i:${port} | xargs kill -9`, (err) => {
-        if (err) {
-          log.info(`no process found using port ${port} or could not kill`);
-        } else {
-          log.info(`killed process using port ${port} (unix)`);
+      exec(`lsof -tiTCP:${portNum} -sTCP:LISTEN`, { timeout: 3000 }, (err, stdout) => {
+        if (err || !stdout) {
+          resolve();
+          return;
         }
-        resolve();
+        const pids = stdout
+          .split(/\s+/)
+          .map((s) => Number(s.trim()))
+          .filter((pid) => Number.isInteger(pid) && pid > 0 && pid !== process.pid);
+        if (pids.length === 0) {
+          resolve();
+          return;
+        }
+        exec(`kill -9 ${pids.join(" ")}`, { timeout: 3000 }, () => resolve());
       });
     }
   });
@@ -95,9 +137,10 @@ let mainWindow = null;
 let currentTheme = "login";
 let isAppQuitting = false;
 let isQuitting = false;
-let authResolved = false;
-let authServer = null;
+let activeAuthAttemptId = 0;
+let authServers = [];
 let authServerPort = 0;
+let activeAppleAuthWindow = null;
 let tray = null;
 let hasShownTrayNotification = false;
 
@@ -184,107 +227,172 @@ function createTray() {
   }
 }
 
-function startAuthServer(preferredPort = 0) {
-  return new Promise(async (resolve, reject) => {
-    if (authServer) { resolve(authServerPort); return; }
+function escapeHtml(text) {
+  return String(text || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 
-    const tryListen = (port, retries = 3) => {
-      return new Promise((res, rej) => {
-        const server = http.createServer((req, res) => {
-          const url = `http://localhost:${port}${req.url}`;
+function buildAuthResultHtml({ ok, errorMessage }) {
+  const title = ok ? "Login Berhasil" : "Login Gagal";
+  const heading = ok ? "Login Berhasil" : "Login Gagal";
+  const subtitle = ok
+    ? "Akun Anda telah terverifikasi."
+    : escapeHtml(errorMessage || "Gagal memverifikasi akun Anda.");
+  const iconMarkup = ok
+    ? `<div class="check ok"><svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></div>`
+    : `<div class="check err"><svg viewBox="0 0 24 24" fill="none" stroke="#ef4444" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></div>`;
+  const hint = ok
+    ? "Atau tab ini akan tertutup otomatis dalam 5 detik"
+    : "Silakan kembali ke aplikasi Vlinked untuk melihat detail dan mencoba lagi.";
+  const autoCloseScript = ok ? "setTimeout(() => window.close(), 5000);" : "";
 
-          // Check if this is the OAuth callback from Google/Firebase
-          if (req.url.startsWith("/__/auth/handler")) {
-            // Handle the callback
-            handleOAuthCallback(url);
-
-            // Respond to browser with success page
-            res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(`<!DOCTYPE html>
+  return `<!DOCTYPE html>
 <html>
 <head>
-  <title>Vlinked - Login Berhasil</title>
+  <meta charset="utf-8" />
+  <title>Vlinked - ${title}</title>
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #ffffff; display: flex; align-items: center; justify-content: center; height: 100vh; }
-    .container { text-align: center; padding: 3rem; }
-    .check { width: 64px; height: 64px; border-radius: 50%; background: #f0fdf4; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 1.5rem; }
+    .container { text-align: center; padding: 3rem; max-width: 520px; }
+    .check { width: 64px; height: 64px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; margin-bottom: 1.5rem; }
+    .check.ok { background: #f0fdf4; }
+    .check.err { background: #fef2f2; }
     .check svg { width: 32px; height: 32px; }
     h1 { color: #1a1a1a; font-size: 1.5rem; font-weight: 700; margin-bottom: 0.5rem; }
-    p { color: #6b7280; font-size: 0.9rem; margin-bottom: 2rem; }
+    p { color: #4b5563; font-size: 0.92rem; line-height: 1.5; margin-bottom: 2rem; word-break: break-word; }
     .btn-open { display: inline-flex; align-items: center; gap: 8px; padding: 12px 28px; background: #5A30FF; color: #ffffff; border: none; border-radius: 8px; font-size: 0.9rem; font-weight: 600; cursor: pointer; text-decoration: none; transition: opacity .15s; }
     .btn-open:hover { opacity: .85; }
-    .hint { color: #9ca3af; font-size: 0.75rem; margin-top: 1rem; }
+    .hint { color: #9ca3af; font-size: 0.78rem; margin-top: 1rem; margin-bottom: 0; }
     .brand { display: inline-flex; align-items: center; gap: 8px; color: #9ca3af; font-size: 0.8rem; margin-top: 2rem; }
-    .brand-dot { width: 20px; height: 20px; border-radius: 6px; background: #5A30FF; display: inline-flex; align-items: center; justify-content: center; color: white; font-size: 10px; font-weight: 800; }
   </style>
 </head>
 <body>
   <div class="container">
-    <div class="check"><svg viewBox="0 0 24 24" fill="none" stroke="#10b981" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></div>
-    <h1>Login Berhasil</h1>
-    <p>Akun Anda telah terverifikasi.</p>
+    ${iconMarkup}
+    <h1>${heading}</h1>
+    <p>${subtitle}</p>
     <a href="vlinked://auth-success" class="btn-open" id="btn-open">Buka Vlinked</a>
-    <p class="hint">Atau tab ini akan tertutup otomatis dalam 5 detik</p>
-    <div class="brand"><svg width="20" height="20" viewBox="0 0 2617 2617" style="border-radius:4px"><rect width="2617" height="2617" fill="#5A30FF" rx="400"/><path d="M743 517c200-50 400 50 500 200s150 350 100 550-200 350-400 400-400-50-500-200-150-350-100-550 200-350 400-400z" fill="#fff"/><path d="M1310 517c200-50 400 50 500 200s150 350 100 550-200 350-400 400-400-50-500-200-150-350-100-550 200-350 400-400z" fill="#fff"/><circle cx="1965" cy="960" r="450" fill="#F79A28"/></svg> Vlinked</div>
+    <p class="hint">${hint}</p>
+    <div class="brand">Vlinked by Vorce</div>
   </div>
   <script>
-    document.getElementById('btn-open').addEventListener('click', function(e) {
-      // Try protocol link
+    document.getElementById('btn-open').addEventListener('click', function() {
       window.location.href = 'vlinked://auth-success';
-      // Close tab after short delay
       setTimeout(() => window.close(), 500);
     });
-    // Auto close after 5s
-    setTimeout(() => window.close(), 5000);
+    ${autoCloseScript}
   </script>
 </body>
-</html>`);
-            return;
+</html>`;
+}
+
+async function closeAuthServers() {
+  const serversToClose = authServers;
+  authServers = [];
+  authServerPort = 0;
+  if (!serversToClose.length) return;
+  await Promise.all(
+    serversToClose.map(
+      (srv) =>
+        new Promise((resolve) => {
+          try {
+            if (typeof srv.closeAllConnections === "function") srv.closeAllConnections();
+            srv.close(() => resolve());
+          } catch (_) {
+            resolve();
           }
+        })
+    )
+  );
+}
 
-          // Default response
-          res.writeHead(200, { "Content-Type": "text/plain" });
-          res.end("ok");
-        });
+function startAuthServer(preferredPort = 0, attemptId = 0) {
+  return new Promise(async (resolve, reject) => {
+    await closeAuthServers();
 
-        server.on("error", async (err) => {
-          if (err.code === "EADDRINUSE" && retries > 0) {
-            log.warn(`Port ${port} in use, retrying in 500ms... (${retries} retries left)`);
-            await new Promise(r => setTimeout(r, 500));
-            tryListen(port, retries - 1).then(res).catch(rej);
-          } else {
-            rej(err);
+    const makeHandler = (boundPort) => async (req, res) => {
+      const fullUrl = `http://localhost:${boundPort}${req.url}`;
+
+      if (req.url && req.url.startsWith("/__/auth/handler")) {
+        const result = await handleOAuthCallback(fullUrl, attemptId);
+        res.writeHead(result.ok ? 200 : 400, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(buildAuthResultHtml({ ok: result.ok, errorMessage: result.error }));
+        setTimeout(() => {
+          if (attemptId === activeAuthAttemptId) {
+            closeAuthServers().catch(() => {});
           }
-        });
+        }, 750);
+        return;
+      }
 
-        server.listen(port, "127.0.0.1", () => {
-          authServer = server;
-          authServerPort = port;
-          log.info("auth callback server listening", { port });
-          res(port);
-        });
-      });
+      res.writeHead(200, { "Content-Type": "text/plain" });
+      res.end("ok");
     };
 
-    // Try preferred port first with retries
+    const bindHost = (port, host) =>
+      new Promise((res, rej) => {
+        const srv = http.createServer(makeHandler(port));
+        srv.on("error", rej);
+        srv.listen(port, host, () => {
+          const actual = srv.address()?.port || port;
+          res({ server: srv, port: actual });
+        });
+      });
+
+    const tryListen = async (port, retries = 3) => {
+      for (let i = 0; i <= retries; i++) {
+        try {
+          const primary = await bindHost(port, "127.0.0.1");
+          authServers.push(primary.server);
+          authServerPort = primary.port;
+
+          // Best-effort IPv6 loopback listener so http://localhost:<port> also works on IPv6-first browsers
+          try {
+            const ipv6 = await bindHost(primary.port, "::1");
+            authServers.push(ipv6.server);
+          } catch (v6Err) {
+            log.info("IPv6 loopback auth listener skipped", { port: primary.port, err: v6Err.code || v6Err.message });
+          }
+
+          log.info("auth callback server listening", { port: primary.port, listeners: authServers.length });
+          return primary.port;
+        } catch (err) {
+          if (err.code === "EADDRINUSE" && i < retries) {
+            log.warn(`Port ${port} in use, retrying in 500ms... (${retries - i} retries left)`);
+            await new Promise((r) => setTimeout(r, 500));
+          } else {
+            throw err;
+          }
+        }
+      }
+    };
+
     if (preferredPort !== 0) {
       try {
-        const port = await tryListen(preferredPort, 5);
-        return resolve(port);
+        const port = await tryListen(preferredPort, 4);
+        resolve(port);
+        return;
       } catch (err) {
-        log.warn(`Could not bind to preferred port ${preferredPort}, trying fallback`);
+        log.warn(`Could not bind to preferred port ${preferredPort}, trying fallback`, { err: err.message });
       }
     }
 
-    // Fallback to unique high port
     const fallbackPort = 28765;
     try {
-      const port = await tryListen(fallbackPort, 3);
+      const port = await tryListen(fallbackPort, 2);
       resolve(port);
-    } catch (err) {
-      // Last resort: random port
-      tryListen(0).then(resolve).catch(reject);
+    } catch (_) {
+      try {
+        const port = await tryListen(0, 1);
+        resolve(port);
+      } catch (lastErr) {
+        reject(lastErr);
+      }
     }
   });
 }
@@ -695,16 +803,16 @@ function broadcast(channel, payload) {
  */
 const AUTH_CALLBACK_PORT = 8765;
 
-function openGoogleAuthInBrowser() {
-  if (authResolved) return;
-  authResolved = false;
-
-  startExternalBrowserOAuth().catch((err) => {
+async function openGoogleAuthInBrowser() {
+  const attemptId = ++activeAuthAttemptId;
+  try {
+    await startExternalBrowserOAuth(attemptId);
+    return { ok: true };
+  } catch (err) {
     log.error("external oauth flow failed", { err: err.message });
     const isRedirectMismatch = err.message?.toLowerCase().includes("redirect_uri") ||
                                err.message?.toLowerCase().includes("mismatch");
     if (isRedirectMismatch) {
-      // Get actual port used (may differ from preferred if port was in use)
       const actualPort = authServerPort || AUTH_CALLBACK_PORT;
       dialog.showErrorBox(
         "Vlinked Auth Setup Required",
@@ -716,40 +824,41 @@ function openGoogleAuthInBrowser() {
         `   http://localhost:${actualPort}/__/auth/handler\n\n` +
         "4. Save dan tunggu 5 menit, lalu coba lagi."
       );
-    } else {
-      dialog.showErrorBox("Vlinked Auth Error", err.message || "Unknown error");
     }
-    if (!authResolved) {
-      broadcast("auth:login-error", { error: err.message });
+    if (attemptId === activeAuthAttemptId) {
+      broadcast("auth:login-error", { error: err.message || "Gagal membuka login Google." });
     }
-  });
+    await closeAuthServers();
+    return { ok: false, error: err.message || "Gagal membuka login Google." };
+  }
 }
 
-async function startExternalBrowserOAuth() {
-  // Reset auth server to get fresh port binding
-  if (authServer) {
-    authServer.close();
-    authServer = null;
-    authServerPort = 0;
-  }
+async function startExternalBrowserOAuth(attemptId) {
+  await closeAuthServers();
 
-  // Force kill any process using the preferred port
+  // Safely stop any stale listener holding the preferred callback port
   await killProcessOnPort(AUTH_CALLBACK_PORT);
-  await new Promise(r => setTimeout(r, 200));
+  await new Promise((r) => setTimeout(r, 150));
 
-  const port = await startAuthServer(AUTH_CALLBACK_PORT);
+  const port = await startAuthServer(AUTH_CALLBACK_PORT, attemptId);
   const continueUri = `http://localhost:${port}/__/auth/handler`;
 
   const authUri = await fetchGoogleAuthUrl(continueUri);
+  if (attemptId !== activeAuthAttemptId) {
+    await closeAuthServers();
+    return;
+  }
   log.info("opening external browser for oauth", { uri: authUri.slice(0, 80) + "..." });
 
-  // Open user's default browser (Chrome, Edge, Firefox, etc.)
   await shell.openExternal(authUri);
 }
 
-async function startExternalBrowserAppleOAuth() {
-  // Apple doesn't support localhost redirect, so we use an internal BrowserWindow
-  // that loads the Apple auth URL with Firebase redirect, then intercept the callback
+async function startExternalBrowserAppleOAuth(attemptId) {
+  if (activeAppleAuthWindow && !activeAppleAuthWindow.isDestroyed()) {
+    activeAppleAuthWindow.close();
+    activeAppleAuthWindow = null;
+  }
+
   const firebaseRedirect = "https://hora-7394b.firebaseapp.com/__/auth/handler";
   
   const res = await fetch(
@@ -767,11 +876,11 @@ async function startExternalBrowserAppleOAuth() {
   const data = await res.json();
   if (!res.ok) throw new Error(data.error?.message || "Failed to get Apple auth URL");
   if (!data.authUri) throw new Error("Firebase tidak mengembalikan URL autentikasi Apple.");
-  
+  if (attemptId !== activeAuthAttemptId) return;
+
   currentAuthSessionId = data.sessionId;
   log.info("apple auth uri ready", { sessionId: currentAuthSessionId?.slice(0, 10) + "..." });
 
-  // Open in a new BrowserWindow to intercept the callback
   const authWindow = new BrowserWindow({
     width: 600,
     height: 700,
@@ -779,88 +888,95 @@ async function startExternalBrowserAppleOAuth() {
     autoHideMenuBar: true,
     webPreferences: { nodeIntegration: false, contextIsolation: true },
   });
+  activeAppleAuthWindow = authWindow;
+
+  let appleHandled = false;
+  const finishAppleCallback = async (url, event) => {
+    if (appleHandled || attemptId !== activeAuthAttemptId) return;
+    if (!url.includes("/__/auth/handler") && !url.includes("/__/auth/action")) return;
+
+    let urlObj;
+    try {
+      urlObj = new URL(url);
+    } catch (_) {
+      return;
+    }
+
+    const oauthErr = urlObj.searchParams.get("error");
+    const code = urlObj.searchParams.get("code");
+    if (!code && !oauthErr) return;
+
+    appleHandled = true;
+    if (event && typeof event.preventDefault === "function") event.preventDefault();
+    if (!authWindow.isDestroyed()) authWindow.close();
+
+    try {
+      if (oauthErr) {
+        throw new Error(urlObj.searchParams.get("error_description") || `Login Apple dibatalkan (${oauthErr}).`);
+      }
+      const authPayload = await exchangeCodeForToken(code, url);
+      const session = await authService.loginWithGoogle(authPayload);
+      if (attemptId === activeAuthAttemptId) {
+        broadcast("auth:login-success", session);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.isMinimized()) mainWindow.restore();
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      }
+    } catch (err) {
+      log.error("apple auth callback failed", { err: err.message });
+      if (attemptId === activeAuthAttemptId) {
+        broadcast("auth:login-error", { error: err.message || "Apple login gagal." });
+      }
+    }
+  };
 
   authWindow.loadURL(data.authUri);
-
-  // Intercept navigation to Firebase callback URL
-  authWindow.webContents.on("will-redirect", async (event, url) => {
-    if (url.includes("/__/auth/handler") || url.includes("/__/auth/action")) {
-      // Firebase auth handler will have the code in the URL
-      try {
-        const urlObj = new URL(url);
-        const code = urlObj.searchParams.get("code");
-        if (code) {
-          event.preventDefault();
-          authWindow.close();
-          const authPayload = await exchangeCodeForToken(code, firebaseRedirect);
-          const session = await authService.loginWithGoogle(authPayload);
-          authResolved = true;
-          broadcast("auth:login-success", session);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.show();
-            mainWindow.focus();
-          }
-        }
-      } catch (err) {
-        log.error("apple auth callback failed", { err: err.message });
-        authResolved = true;
-        broadcast("auth:login-error", { error: err.message });
-        authWindow.close();
-      }
-    }
-  });
-
-  // Also check page title/URL changes for the callback
-  authWindow.webContents.on("did-navigate", async (event, url) => {
-    if (url.includes("/__/auth/handler")) {
-      try {
-        const urlObj = new URL(url);
-        const code = urlObj.searchParams.get("code");
-        if (code) {
-          authWindow.close();
-          const authPayload = await exchangeCodeForToken(code, firebaseRedirect);
-          const session = await authService.loginWithGoogle(authPayload);
-          authResolved = true;
-          broadcast("auth:login-success", session);
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            if (mainWindow.isMinimized()) mainWindow.restore();
-            mainWindow.show();
-            mainWindow.focus();
-          }
-        }
-      } catch (err) {
-        log.error("apple auth navigate failed", { err: err.message });
-        authResolved = true;
-        broadcast("auth:login-error", { error: err.message });
-        authWindow.close();
-      }
-    }
-  });
+  authWindow.webContents.on("will-redirect", (event, url) => finishAppleCallback(url, event));
+  authWindow.webContents.on("did-navigate", (_event, url) => finishAppleCallback(url, null));
 
   authWindow.on("closed", () => {
-    if (!authResolved) {
-      broadcast("auth:login-error", { error: "Login dibatalkan." });
+    if (activeAppleAuthWindow === authWindow) activeAppleAuthWindow = null;
+    if (!appleHandled && attemptId === activeAuthAttemptId) {
+      broadcast("auth:login-error", { error: "Login Apple dibatalkan." });
     }
   });
 }
 
-function openAppleAuthInBrowser() {
-  if (authResolved) return;
-  authResolved = false;
-
-  startExternalBrowserAppleOAuth().catch((err) => {
+async function openAppleAuthInBrowser() {
+  const attemptId = ++activeAuthAttemptId;
+  try {
+    await startExternalBrowserAppleOAuth(attemptId);
+    return { ok: true };
+  } catch (err) {
     log.error("apple oauth flow failed", { err: err.message });
-    dialog.showErrorBox("Vlinked Auth Error", err.message || "Apple login gagal");
-    if (!authResolved) {
-      broadcast("auth:login-error", { error: err.message });
+    if (attemptId === activeAuthAttemptId) {
+      broadcast("auth:login-error", { error: err.message || "Apple login gagal." });
     }
-  });
+    return { ok: false, error: err.message || "Apple login gagal." };
+  }
+}
+
+async function cancelPendingAuth() {
+  activeAuthAttemptId += 1;
+  currentAuthSessionId = null;
+  if (activeAppleAuthWindow && !activeAppleAuthWindow.isDestroyed()) {
+    activeAppleAuthWindow.close();
+    activeAppleAuthWindow = null;
+  }
+  await closeAuthServers();
 }
 
 async function exchangeCodeForToken(code, redirectUri) {
   if (!currentAuthSessionId) {
-    throw new Error("Session ID tidak tersedia. Silakan coba login lagi.");
+    throw new Error("Session ID autentikasi tidak tersedia atau kedaluwarsa. Silakan coba login lagi.");
+  }
+
+  let effectiveRequestUri = redirectUri;
+  if (code && !String(redirectUri).includes("code=")) {
+    const sep = String(redirectUri).includes("?") ? "&" : "?";
+    effectiveRequestUri = `${redirectUri}${sep}code=${encodeURIComponent(code)}`;
   }
 
   // Exchange OAuth authorization code for Firebase ID token using sessionId
@@ -870,9 +986,8 @@ async function exchangeCodeForToken(code, redirectUri) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        requestUri: redirectUri,
+        requestUri: effectiveRequestUri,
         sessionId: currentAuthSessionId,
-        code,
         returnSecureToken: true,
         returnIdpCredential: true,
       }),
@@ -885,7 +1000,7 @@ async function exchangeCodeForToken(code, redirectUri) {
     throw new Error(msg || "Gagal menukar code dengan token");
   }
 
-  // Clear session ID after use
+  // Clear session ID after successful use
   currentAuthSessionId = null;
 
   if (!data.idToken) {
@@ -903,34 +1018,40 @@ async function exchangeCodeForToken(code, redirectUri) {
   };
 }
 
-async function handleOAuthCallback(url) {
-  log.info("oauth callback received", { url });
+async function handleOAuthCallback(url, attemptId = activeAuthAttemptId) {
+  log.info("oauth callback received", { url: url.split("?")[0] });
 
   try {
-    // Parse URL to find authorization code
+    if (attemptId && attemptId !== activeAuthAttemptId) {
+      return { ok: false, error: "Sesi login ini sudah digantikan oleh percobaan baru." };
+    }
+
     const urlObj = new URL(url);
     const params = new URLSearchParams(urlObj.search);
 
-    // Log all params for debugging
-    const allParams = Object.fromEntries(params.entries());
-    log.info("callback params", allParams);
+    const oauthError = params.get("error");
+    if (oauthError) {
+      const desc = params.get("error_description") || oauthError;
+      throw new Error(`Autentikasi Google dibatalkan atau ditolak (${desc}).`);
+    }
 
-    // Check for authorization code (OAuth 2.0 flow)
     const code = params.get("code");
-
     if (!code) {
-      log.error("no auth code found in callback", { url });
-      throw new Error("Kode autentikasi tidak ditemukan. Parameter: " + JSON.stringify(allParams).slice(0, 200));
+      const paramKeys = Array.from(params.keys()).join(", ");
+      log.error("no auth code found in callback", { paramKeys });
+      throw new Error(`Kode autentikasi tidak ditemukan di callback (${paramKeys || "kosong"}).`);
     }
 
     log.info("auth code received, exchanging for token");
 
-    // Exchange code for Firebase ID token
     const authPayload = await exchangeCodeForToken(code, url);
     log.info("token received", { idToken: authPayload.idToken.slice(0, 20) + "..." });
 
     const session = await authService.loginWithGoogle(authPayload);
-    authResolved = true;
+    if (attemptId && attemptId !== activeAuthAttemptId) {
+      return { ok: false, error: "Sesi login dibatalkan." };
+    }
+
     broadcast("auth:login-success", session);
 
     // Bring app to foreground immediately after successful login
@@ -940,10 +1061,18 @@ async function handleOAuthCallback(url) {
       mainWindow.focus();
       mainWindow.flashFrame(false);
     }
+    return { ok: true, session };
   } catch (err) {
     log.warn("oauth callback failed", { err: err.message });
-    authResolved = true;
-    broadcast("auth:login-error", { error: err.message });
+    if (!attemptId || attemptId === activeAuthAttemptId) {
+      broadcast("auth:login-error", { error: err.message || "Gagal memproses login Google." });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    }
+    return { ok: false, error: err.message || "Gagal memproses login Google." };
   }
 }
 
@@ -962,20 +1091,23 @@ function openMacPreferences(url) {
 
 function setupIpc() {
   ipcMain.handle("auth:open-google", async () => {
-    openGoogleAuthInBrowser();
-    return { ok: true };
+    return await openGoogleAuthInBrowser();
   });
 
   ipcMain.handle("auth:open-apple", async () => {
-    openAppleAuthInBrowser();
+    return await openAppleAuthInBrowser();
+  });
+
+  ipcMain.handle("auth:cancel", async () => {
+    await cancelPendingAuth();
     return { ok: true };
   });
 
   ipcMain.handle("auth:logout", async () => {
+    await cancelPendingAuth();
     await monitor.stop();
     broadcast("monitor:status-changed", { running: false });
     await authService.logout();
-    authResolved = false;
     return { ok: true };
   });
 
@@ -1313,11 +1445,7 @@ function setupIpc() {
 // Cleanup on app quit
 app.on("before-quit", async () => {
   isAppQuitting = true;
-  if (authServer) {
-    log.info("closing auth server");
-    authServer.close();
-    authServer = null;
-  }
+  await closeAuthServers();
 });
 
 app.whenReady().then(async () => {
@@ -1353,7 +1481,13 @@ app.whenReady().then(async () => {
       if (authService.isLoggedIn()) {
         const session = await authService.getSession();
         log.info("Auto-login session restored on startup", { email: session?.email, companyId: session?.companyId });
-        broadcast("auth:login-success", session);
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          if (mainWindow.webContents.isLoading()) {
+            mainWindow.webContents.once("did-finish-load", () => broadcast("auth:login-success", session));
+          } else {
+            broadcast("auth:login-success", session);
+          }
+        }
         if (!monitor.isRunning()) {
           const { deviceId, info, error } = await deviceService.ensureRegistered();
           if (info) {
@@ -1411,6 +1545,6 @@ app.on("before-quit", async () => {
   await monitor.stop();
   await deviceService.markOffline();
   await localApiServer.stop();
-  if (authServer) { authServer.close(); authServer = null; }
+  await closeAuthServers();
 });
 

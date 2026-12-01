@@ -30,6 +30,7 @@ let authInstance = null;
 let dbInstance = null;
 let realtimeDbInstance = null;
 let authReadyPromise = null;
+let explicitSignOutInProgress = false;
 let storageWriteQueue = Promise.resolve();
 
 function getStoragePath() {
@@ -99,7 +100,8 @@ function writeStorageMapSync(data) {
 
   // Always write JSON backup so power loss or OS keyring lock at boot never breaks auto-login
   try {
-    fs.writeFileSync(jsonPath, serialized, "utf8");
+    const writeOpts = process.platform === "win32" ? { encoding: "utf8" } : { encoding: "utf8", mode: 0o600 };
+    fs.writeFileSync(jsonPath, serialized, writeOpts);
   } catch (e) {
     log.warn("Failed to write backup auth session JSON", { err: e.message });
   }
@@ -182,14 +184,23 @@ function initFirebase() {
           const token = await user.getIdToken();
           tokenStore.saveToken(token);
           tokenStore.setDisplayEmail(user.email || "");
+          const prevCreds = tokenStore.loadAuthCredentials() || {};
+          tokenStore.saveAuthCredentials({
+            ...prevCreds,
+            refreshToken: user.refreshToken || prevCreds.refreshToken || "",
+            uid: user.uid || prevCreds.uid || "",
+            email: user.email || prevCreds.email || "",
+            displayName: user.displayName || prevCreds.displayName || "",
+            savedAt: Date.now(),
+          });
           log.info("tokenStore updated via onIdTokenChanged", { email: user.email });
         } catch (err) {
           log.error("Failed to update tokenStore in onIdTokenChanged", { err: err.message });
         }
-      } else if (initialAuthChecked && !tokenStore.loadAuthCredentials()) {
+      } else if (explicitSignOutInProgress && initialAuthChecked) {
         tokenStore.clearToken();
         tokenStore.setDisplayEmail(null);
-        log.info("tokenStore cleared via onIdTokenChanged");
+        log.info("tokenStore cleared via explicit sign-out");
       }
     });
   }
@@ -235,6 +246,36 @@ async function tryRestoreFromSavedCredentials(auth) {
       }
     } catch (err) {
       log.warn("Cached OAuth credential sign-in failed (may be expired)", { err: err.message });
+    }
+  }
+
+  // Attempt 2: Exchange Firebase refreshToken for fresh ID token so cached session stays valid
+  if (savedCreds.refreshToken) {
+    try {
+      log.info("Refreshing Firebase ID token from saved refreshToken...");
+      const res = await fetch(
+        `https://securetoken.googleapis.com/v1/token?key=${config.firebase.apiKey}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: `grant_type=refresh_token&refresh_token=${encodeURIComponent(savedCreds.refreshToken)}`,
+        }
+      );
+      const data = await res.json();
+      if (res.ok && data.id_token) {
+        tokenStore.saveToken(data.id_token);
+        tokenStore.saveAuthCredentials({
+          ...savedCreds,
+          refreshToken: data.refresh_token || savedCreds.refreshToken,
+          uid: data.user_id || savedCreds.uid || "",
+          savedAt: Date.now(),
+        });
+        log.info("Refreshed ID token from saved Firebase refreshToken", { uid: data.user_id || savedCreds.uid });
+      } else {
+        log.warn("Firebase refreshToken exchange failed", { status: res.status, msg: data?.error?.message });
+      }
+    } catch (err) {
+      log.warn("Firebase refreshToken exchange network warning", { err: err.message });
     }
   }
 
@@ -346,16 +387,21 @@ function waitForAuthenticatedUser(timeoutMs = 15000) {
 }
 
 async function signOutFirebase() {
-  tokenStore.clearAuthCredentials();
-  tokenStore.setCachedSession(null);
+  explicitSignOutInProgress = true;
   try {
-    const binPath = getStoragePath();
-    const jsonPath = getBackupJsonPath();
-    if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
-    if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
-  } catch (_) {}
-  await signOut(getAuthInstance());
-  log.info("firebase auth signed out and storage cleared");
+    tokenStore.clearAuthCredentials();
+    tokenStore.setCachedSession(null);
+    try {
+      const binPath = getStoragePath();
+      const jsonPath = getBackupJsonPath();
+      if (fs.existsSync(binPath)) fs.unlinkSync(binPath);
+      if (fs.existsSync(jsonPath)) fs.unlinkSync(jsonPath);
+    } catch (_) {}
+    await signOut(getAuthInstance());
+    log.info("firebase auth signed out and storage cleared");
+  } finally {
+    explicitSignOutInProgress = false;
+  }
 }
 
 module.exports = {

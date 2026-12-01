@@ -56,7 +56,8 @@ async function loginWithGoogle(authPayload) {
 function isLoggedIn() {
   if (firebaseClient.getCurrentUser()) return true;
   const cached = tokenStore.getCachedSession();
-  return Boolean(cached?.uid && cached?.companyId && (tokenStore.loadToken() || tokenStore.loadAuthCredentials()));
+  const hasPersistedAuth = Boolean(tokenStore.loadToken() || tokenStore.loadAuthCredentials());
+  return Boolean(cached?.uid && cached?.companyId && hasPersistedAuth);
 }
 
 async function logout() {
@@ -105,6 +106,10 @@ async function getSession() {
 
   let binding = null;
   if (user) {
+    try {
+      const freshToken = await user.getIdToken();
+      tokenStore.saveToken(freshToken);
+    } catch (_) {}
     try {
       binding = await userBindingService.getAuthenticatedBinding();
       if (binding) {

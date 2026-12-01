@@ -1,13 +1,10 @@
-const fs = require('fs');
-const path = require('path');
-
 let addon = null;
 let loadError = null;
 let resolvedPath = "";
 let isStub = true; // Assume stub until proven otherwise
 
 try {
-  resolvedPath = require.resolve('./build/Release/wifi_native.node');
+  resolvedPath = require.resolve("./build/Release/wifi_native.node");
 } catch (err) {
   loadError = err;
 }
@@ -24,14 +21,16 @@ if (resolvedPath) {
 // Fallback stub if real addon failed to load
 if (!addon) {
   addon = {
-    getSSID: () => null
+    getSSID: () => null,
+    lockScreen: () => false,
   };
   isStub = true;
 }
 
 module.exports = {
   getSSID: addon.getSSID,
-  loadError: loadError,
-  resolvedPath: resolvedPath,
-  isStub: isStub
+  lockScreen: typeof addon.lockScreen === "function" ? addon.lockScreen : () => false,
+  loadError,
+  resolvedPath,
+  isStub,
 };

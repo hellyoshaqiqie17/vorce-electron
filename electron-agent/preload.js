@@ -15,6 +15,7 @@ const channels = {
   invoke: [
     "auth:open-google",
     "auth:open-apple",
+    "auth:cancel",
     "auth:logout",
     "auth:session",
     "device:register",

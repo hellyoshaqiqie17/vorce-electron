@@ -23,46 +23,76 @@ function firstString(...values) {
 }
 
 async function readUserProfileByUid(db, uid) {
-  const snap = await getDoc(doc(db, "users", uid));
-  if (!snap.exists()) return null;
-  return { id: snap.id, ...snap.data() };
+  try {
+    const snap = await getDoc(doc(db, "users", uid));
+    if (!snap.exists()) return { profile: null, error: null };
+    return { profile: { id: snap.id, ...snap.data() }, error: null };
+  } catch (err) {
+    log.warn("readUserProfileByUid failed", { uid, code: err?.code, err: err?.message });
+    return { profile: null, error: err };
+  }
 }
 
 async function readUserProfileByEmail(db, email) {
-  if (!email) return null;
+  if (!email) return { profile: null, error: null };
   const normalizedEmail = String(email).trim().toLowerCase();
+  let lastError = null;
 
-  const directSnap = await getDoc(doc(db, "users", normalizedEmail));
-  if (directSnap.exists()) return { id: directSnap.id, ...directSnap.data() };
+  try {
+    const directSnap = await getDoc(doc(db, "users", normalizedEmail));
+    if (directSnap.exists()) return { profile: { id: directSnap.id, ...directSnap.data() }, error: null };
+  } catch (err) {
+    lastError = err;
+    log.warn("readUserProfileByEmail direct doc lookup failed", { email: normalizedEmail, code: err?.code, err: err?.message });
+  }
 
-  const q = query(collection(db, "users"), where("email", "==", normalizedEmail), limit(1));
-  const snaps = await getDocs(q);
-  if (snaps.empty) {
+  try {
+    const q = query(collection(db, "users"), where("email", "==", normalizedEmail), limit(1));
+    const snaps = await getDocs(q);
+    if (!snaps.empty) {
+      const snap = snaps.docs[0];
+      return { profile: { id: snap.id, ...snap.data() }, error: null };
+    }
+  } catch (err) {
+    lastError = err;
+    log.warn("readUserProfileByEmail where(email) query failed", { email: normalizedEmail, code: err?.code, err: err?.message });
+  }
+
+  try {
     const userEmailQuery = query(collection(db, "users"), where("userEmail", "==", normalizedEmail), limit(1));
     const userEmailSnaps = await getDocs(userEmailQuery);
-    if (userEmailSnaps.empty) return null;
-    const snap = userEmailSnaps.docs[0];
-    return { id: snap.id, ...snap.data() };
+    if (!userEmailSnaps.empty) {
+      const snap = userEmailSnaps.docs[0];
+      return { profile: { id: snap.id, ...snap.data() }, error: null };
+    }
+  } catch (err) {
+    lastError = err;
+    log.warn("readUserProfileByEmail where(userEmail) query failed", { email: normalizedEmail, code: err?.code, err: err?.message });
   }
-  const snap = snaps.docs[0];
-  return { id: snap.id, ...snap.data() };
+
+  return { profile: null, error: lastError };
 }
 
 async function readCompanyName(db, companyId, profileCompanyName) {
   if (profileCompanyName) return profileCompanyName;
   if (!companyId) return "";
 
-  const snap = await getDoc(doc(db, "companies", companyId));
-  if (!snap.exists()) return "";
+  try {
+    const snap = await getDoc(doc(db, "companies", companyId));
+    if (!snap.exists()) return "";
 
-  const data = snap.data() || {};
-  return firstString(
-    data.companyName,
-    data.name,
-    data.displayName,
-    data.organizationName,
-    data.namaPerusahaan
-  );
+    const data = snap.data() || {};
+    return firstString(
+      data.companyName,
+      data.name,
+      data.displayName,
+      data.organizationName,
+      data.namaPerusahaan
+    );
+  } catch (err) {
+    log.warn("readCompanyName failed, using fallback", { companyId, code: err?.code, err: err?.message });
+    return "";
+  }
 }
 
 async function getAuthenticatedBinding() {
@@ -87,12 +117,17 @@ async function getAuthenticatedBinding() {
 
   try {
     const db = firebaseClient.getDb();
-    const profile =
-      (await readUserProfileByUid(db, user.uid)) ||
-      (await readUserProfileByEmail(db, user.email || ""));
+    const uidRes = await readUserProfileByUid(db, user.uid);
+    const emailRes = uidRes.profile ? { profile: null, error: null } : await readUserProfileByEmail(db, user.email || "");
+    const profile = uidRes.profile || emailRes.profile;
 
     if (!profile) {
-      throw new Error(`Profil user tidak ditemukan di collection users untuk uid=${user.uid}, email=${user.email || "-"}.`);
+      const lookupErr = uidRes.error || emailRes.error;
+      if (lookupErr) {
+        const reason = lookupErr.code ? `${lookupErr.code}: ${lookupErr.message}` : lookupErr.message;
+        throw new Error(`Gagal mengakses profil user di Firestore (${reason}).`);
+      }
+      throw new Error(`Akun (${user.email || user.uid}) belum terdaftar di organisasi VLinked/Vorce.`);
     }
 
     const companyId = firstString(
@@ -106,7 +141,7 @@ async function getAuthenticatedBinding() {
     );
 
     if (!companyId) {
-      throw new Error("Profil user tidak memiliki companyId.");
+      throw new Error(`Akun ${user.email || user.uid} belum terhubung ke perusahaan (companyId kosong).`);
     }
 
     const userId = user.uid;

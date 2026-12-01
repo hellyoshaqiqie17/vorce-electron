@@ -22,6 +22,27 @@ function tokenPath() {
   return path.join(app.getPath("userData"), config.storage.tokenFile);
 }
 
+function tokenJsonPath() {
+  return path.join(app.getPath("userData"), "vlinked-agent-token.json");
+}
+
+function credsBinPath() {
+  return path.join(app.getPath("userData"), "vlinked-auth-creds.bin");
+}
+
+function credsJsonPath() {
+  return path.join(app.getPath("userData"), "vlinked-auth-creds.json");
+}
+
+function writeRestrictedJson(filePath, value) {
+  const opts = process.platform === "win32" ? { encoding: "utf8" } : { encoding: "utf8", mode: 0o600 };
+  fs.writeFileSync(filePath, typeof value === "string" ? value : JSON.stringify(value, null, 2), opts);
+}
+
+function isReadableTokenString(str) {
+  return typeof str === "string" && str.length > 20 && /^[\x21-\x7E]+$/.test(str);
+}
+
 function statePath() {
   return path.join(app.getPath("userData"), config.storage.stateFile);
 }
@@ -49,6 +70,11 @@ function saveToken(token) {
   if (!token || typeof token !== "string") return;
   ensureUserDataDir();
   try {
+    writeRestrictedJson(tokenJsonPath(), { token, savedAt: Date.now() });
+  } catch (err) {
+    log.warn("Failed to write backup token JSON", { err: err.message });
+  }
+  try {
     if (safeStorageAvailable()) {
       const buf = safeStorage.encryptString(token);
       fs.writeFileSync(tokenPath(), buf);
@@ -67,25 +93,45 @@ function saveToken(token) {
 function loadToken() {
   try {
     const p = tokenPath();
-    if (!fs.existsSync(p)) return null;
-    const buf = fs.readFileSync(p);
-    if (safeStorageAvailable()) {
-      try {
-        return safeStorage.decryptString(buf);
-      } catch (_) {
-        return buf.toString("utf8");
+    if (fs.existsSync(p)) {
+      const buf = fs.readFileSync(p);
+      if (safeStorageAvailable()) {
+        try {
+          const decrypted = safeStorage.decryptString(buf);
+          if (isReadableTokenString(decrypted)) return decrypted;
+        } catch (_) {
+          const utf = buf.toString("utf8");
+          if (isReadableTokenString(utf)) return utf;
+        }
+      } else {
+        const utf = buf.toString("utf8");
+        if (isReadableTokenString(utf)) return utf;
       }
     }
-    return buf.toString("utf8");
   } catch (err) {
-    log.error("Failed to read token", { err: err.message });
-    return null;
+    log.warn("Failed to read primary token bin, checking backup JSON", { err: err.message });
   }
+
+  try {
+    const jp = tokenJsonPath();
+    if (fs.existsSync(jp)) {
+      const parsed = JSON.parse(fs.readFileSync(jp, "utf8"));
+      if (isReadableTokenString(parsed?.token)) return parsed.token;
+    }
+  } catch (err) {
+    log.warn("Failed to read backup token JSON", { err: err.message });
+  }
+  return null;
 }
 
 function clearToken() {
   try {
-    fs.unlinkSync(tokenPath());
+    if (fs.existsSync(tokenPath())) fs.unlinkSync(tokenPath());
+  } catch (_) {
+    /* missing is fine */
+  }
+  try {
+    if (fs.existsSync(tokenJsonPath())) fs.unlinkSync(tokenJsonPath());
   } catch (_) {
     /* missing is fine */
   }
@@ -145,13 +191,22 @@ function setDisplayEmail(email) {
 function saveAuthCredentials(creds) {
   if (!creds || typeof creds !== "object") return;
   ensureUserDataDir();
-  const p = path.join(app.getPath("userData"), "vlinked-auth-creds.bin");
+  const binPath = credsBinPath();
+  const jsonPath = credsJsonPath();
+  const json = JSON.stringify(creds);
+
+  // Backup 0o600 JSON survives macOS Keychain ACL changes across updates & Windows DPAPI resets
   try {
-    const json = JSON.stringify(creds);
+    writeRestrictedJson(jsonPath, json);
+  } catch (err) {
+    log.warn("Failed to write backup auth credentials JSON", { err: err.message });
+  }
+
+  try {
     if (safeStorageAvailable()) {
-      fs.writeFileSync(p, safeStorage.encryptString(json));
+      fs.writeFileSync(binPath, safeStorage.encryptString(json));
     } else {
-      fs.writeFileSync(p, Buffer.from(json, "utf8"));
+      fs.writeFileSync(binPath, Buffer.from(json, "utf8"));
     }
   } catch (err) {
     log.error("Failed to save auth credentials", { err: err.message });
@@ -159,31 +214,47 @@ function saveAuthCredentials(creds) {
 }
 
 function loadAuthCredentials() {
-  try {
-    const p = path.join(app.getPath("userData"), "vlinked-auth-creds.bin");
-    if (!fs.existsSync(p)) return null;
-    const buf = fs.readFileSync(p);
-    let json = "";
-    if (safeStorageAvailable()) {
-      try {
-        json = safeStorage.decryptString(buf);
-      } catch (_) {
+  const binPath = credsBinPath();
+  const jsonPath = credsJsonPath();
+
+  if (fs.existsSync(binPath)) {
+    try {
+      const buf = fs.readFileSync(binPath);
+      let json = "";
+      if (safeStorageAvailable()) {
+        try {
+          json = safeStorage.decryptString(buf);
+        } catch (_) {
+          json = buf.toString("utf8");
+        }
+      } else {
         json = buf.toString("utf8");
       }
-    } else {
-      json = buf.toString("utf8");
+      const parsed = JSON.parse(json);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch (err) {
+      log.warn("Primary auth credentials bin unreadable, trying backup JSON", { err: err.message });
     }
-    return JSON.parse(json);
-  } catch (err) {
-    log.warn("Failed to load auth credentials", { err: err.message });
-    return null;
   }
+
+  if (fs.existsSync(jsonPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch (err) {
+      log.warn("Backup auth credentials JSON unreadable", { err: err.message });
+    }
+  }
+
+  return null;
 }
 
 function clearAuthCredentials() {
   try {
-    const p = path.join(app.getPath("userData"), "vlinked-auth-creds.bin");
-    if (fs.existsSync(p)) fs.unlinkSync(p);
+    if (fs.existsSync(credsBinPath())) fs.unlinkSync(credsBinPath());
+  } catch (_) {}
+  try {
+    if (fs.existsSync(credsJsonPath())) fs.unlinkSync(credsJsonPath());
   } catch (_) {}
 }
 

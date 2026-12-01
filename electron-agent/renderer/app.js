@@ -10,7 +10,7 @@ const api = window.vlinkedAgent;
 const $ = (sel) => document.querySelector(sel);
 
 const els = {
-  viewLogin: $("#view-login"), viewDashboard: $("#view-dashboard"), btnGoogleLogin: $("#btn-google-login"), loginError: $("#login-error"),
+  viewLogin: $("#view-login"), viewDashboard: $("#view-dashboard"), btnGoogleLogin: $("#btn-google-login"), btnAppleLogin: $("#btn-apple-login"), btnLoginCancel: $("#btn-login-cancel"), loginError: $("#login-error"),
   sessionEmail: $("#session-email"), btnLogout: $("#btn-logout"), btnToggle: $("#btn-toggle"), statusDot: $("#status-dot"), statusText: $("#status-text"), syncMode: $("#sync-mode"),
   syncStatus: $("#sync-status"), companyName: $("#company-name"), deviceCount: $("#device-count"), lastSync: $("#last-sync"), deviceIdCompact: $("#device-id-compact"), healthScore: $("#health-score"),
   kpiCpu: $("#kpi-cpu"), kpiRam: $("#kpi-ram"), kpiSessions: $("#kpi-sessions"), kpiProcesses: $("#kpi-processes"), kpiNetwork: $("#kpi-network"), kpiHealth: $("#kpi-health"),
@@ -33,6 +33,8 @@ let lastSample = null;
 let currentVersion = "—";
 let currentUpdateState = { status: "idle" };
 let updateDeferred = false;
+let afterLoginInFlight = false;
+let dashboardEntered = false;
 
 const analytics = {
   samples: [],
@@ -120,7 +122,23 @@ function setStatus(isRunning) {
   setText(els.btnToggle, running ? "Berhenti Monitoring" : "Mulai Monitoring");
 }
 function showLoginError(message) { els.loginError.hidden = !message; setText(els.loginError, message || ""); }
-function setLoginBusy(busy) { els.btnGoogleLogin.disabled = busy; setText(els.btnGoogleLogin.querySelector(".btn-label"), busy ? "Memproses…" : "Masuk dengan Google"); }
+function setLoginBusy(busy, provider = "google") {
+  if (els.btnGoogleLogin) {
+    els.btnGoogleLogin.disabled = busy;
+    setText(
+      els.btnGoogleLogin.querySelector(".btn-label"),
+      busy && provider === "google" ? "Memproses…" : "Login with Google"
+    );
+  }
+  if (els.btnAppleLogin) {
+    els.btnAppleLogin.disabled = busy;
+    const appleLabel = els.btnAppleLogin.querySelector(".btn-label") || els.btnAppleLogin.querySelector("span");
+    setText(appleLabel, busy && provider === "apple" ? "Memproses…" : "Login with Apple");
+  }
+  if (els.btnLoginCancel) {
+    els.btnLoginCancel.hidden = !busy;
+  }
+}
 
 function routeMeta(route) {
   return {
@@ -629,19 +647,29 @@ function renderDashboard(sample) {
 }
 
 async function afterLogin(session) {
-  showDashboard(session); showLoginError("");
-  const start = await api.invoke("monitor:start");
-  if (start.ok) {
-    setStatus(true);
-    if (start.deviceId) setText(els.deviceIdCompact, start.deviceId);
-  } else {
-    const status = await api.invoke("monitor:status");
-    if (status?.ok && status.data?.running) {
+  if (dashboardEntered || afterLoginInFlight) {
+    if (session) showDashboard(session);
+    return;
+  }
+  afterLoginInFlight = true;
+  try {
+    showDashboard(session); showLoginError("");
+    const start = await api.invoke("monitor:start");
+    if (start.ok) {
       setStatus(true);
-      if (status.data.deviceId) setText(els.deviceIdCompact, status.data.deviceId);
+      if (start.deviceId) setText(els.deviceIdCompact, start.deviceId);
     } else {
-      showLoginError(start.error || "Gagal memulai monitor.");
+      const status = await api.invoke("monitor:status");
+      if (status?.ok && status.data?.running) {
+        setStatus(true);
+        if (status.data.deviceId) setText(els.deviceIdCompact, status.data.deviceId);
+      } else {
+        showLoginError(start.error || "Gagal memulai monitor.");
+      }
     }
+    dashboardEntered = true;
+  } finally {
+    afterLoginInFlight = false;
   }
 }
 
@@ -660,10 +688,51 @@ api.on("device:info", ({ deviceId, info, intervalMs }) => {
   }
 });
 
-els.btnGoogleLogin.addEventListener("click", async () => { showLoginError(""); setLoginBusy(true); try { await api.invoke("auth:open-google"); } catch (err) { showLoginError(err?.message || "Terjadi kesalahan."); setLoginBusy(false); } });
-document.getElementById("btn-apple-login")?.addEventListener("click", async () => { showLoginError(""); setLoginBusy(true); try { await api.invoke("auth:open-apple"); } catch (err) { showLoginError(err?.message || "Terjadi kesalahan."); setLoginBusy(false); } });
+els.btnGoogleLogin.addEventListener("click", async () => {
+  showLoginError("");
+  setLoginBusy(true, "google");
+  try {
+    const res = await api.invoke("auth:open-google");
+    if (res && res.ok === false) {
+      showLoginError(res.error || "Gagal membuka login Google.");
+      setLoginBusy(false);
+    }
+  } catch (err) {
+    showLoginError(err?.message || "Terjadi kesalahan.");
+    setLoginBusy(false);
+  }
+});
+els.btnAppleLogin?.addEventListener("click", async () => {
+  showLoginError("");
+  setLoginBusy(true, "apple");
+  try {
+    const res = await api.invoke("auth:open-apple");
+    if (res && res.ok === false) {
+      showLoginError(res.error || "Gagal membuka login Apple.");
+      setLoginBusy(false);
+    }
+  } catch (err) {
+    showLoginError(err?.message || "Terjadi kesalahan.");
+    setLoginBusy(false);
+  }
+});
+els.btnLoginCancel?.addEventListener("click", async () => {
+  try { await api.invoke("auth:cancel"); } catch (_) {}
+  setLoginBusy(false);
+  showLoginError("Login dibatalkan. Silakan klik tombol masuk untuk mencoba lagi.");
+});
 api.on("auth:login-success", async (session) => { setLoginBusy(false); try { await afterLogin(session); } catch (err) { showLoginError(err?.message || "Terjadi kesalahan."); } });
-els.btnLogout.addEventListener("click", async () => { await api.invoke("auth:logout"); setStatus(false); showLogin(); });
+api.on("auth:login-error", (payload) => {
+  setLoginBusy(false);
+  showLoginError(payload?.error || "Login gagal. Silakan coba lagi.");
+});
+els.btnLogout.addEventListener("click", async () => {
+  dashboardEntered = false;
+  afterLoginInFlight = false;
+  await api.invoke("auth:logout");
+  setStatus(false);
+  showLogin();
+});
 
 const btnQuitApp = $("#btn-quit-app");
 const btnExitCancel = $("#btn-exit-cancel");

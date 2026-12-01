@@ -122,6 +122,9 @@ button { cursor: pointer; }
 .btn-oauth:hover { transform: translateY(-1px); box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05); }
 .btn-oauth:active { transform: translateY(0); }
 .btn-oauth:disabled { opacity: 0.6; cursor: not-allowed; }
+.btn-login-cancel { margin-top: 10px; width: 100%; padding: 10px 14px; border-radius: var(--radius); border: 1px solid rgba(255, 255, 255, 0.28); background: rgba(255, 255, 255, 0.12); color: #ffffff; font-size: 12px; font-weight: 600; cursor: pointer; transition: background 0.15s, border-color 0.15s; }
+.btn-login-cancel:hover { background: rgba(255, 255, 255, 0.2); border-color: rgba(255, 255, 255, 0.45); }
+.btn-login-cancel[hidden] { display: none; }
 .surface-error { margin: 16px 0 0; padding: 12px; border-radius: 8px; background: rgba(239, 68, 68, 0.2); color: #ffffff; border: 1px solid rgba(239, 68, 68, 0.4); font-size: 13px; text-align: center; }
 .login-footer { color: rgba(255, 255, 255, 0.4); font-size: 12px; margin-top: 48px; position: relative; z-index: 1; }
 
