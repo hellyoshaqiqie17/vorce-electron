@@ -487,8 +487,15 @@ async function getReport(rendererLocationStatus, deviceService, authService, mon
   // Section 7: Pipeline Diagnostics
   const pipeline = Object.values(pipelineState);
 
+  let binding = null;
+  try {
+    const userBindingService = require("./userBindingService");
+    binding = userBindingService.getLastBindingDiagnostics();
+  } catch (_) {}
+
   return {
     agentStatus,
+    binding,
     collectors: formattedCollectors,
     wifi: wifiInfo,
     permissions,

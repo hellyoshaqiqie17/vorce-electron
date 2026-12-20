@@ -14,8 +14,12 @@ require("dotenv").config({ path: path.resolve(__dirname, "../.env") });
 const DEFAULT_API_BASE_URL =
   "https://asia-southeast2-hora-7394b.cloudfunctions.net/api";
 
+const DEFAULT_VORCE_API_BASE_URL =
+  "https://api-y4ntpb3uvq-et.a.run.app";
+
 const config = {
   apiBaseUrl: process.env.VORCE_API_BASE_URL || DEFAULT_API_BASE_URL,
+  vorceApiBaseUrl: process.env.VORCE_CLOUD_API_BASE_URL || DEFAULT_VORCE_API_BASE_URL,
 
   firebase: {
     apiKey: "AIzaSyDcc3oP_lGYg9ikBn0mq--wdH27aQ5LFlc",

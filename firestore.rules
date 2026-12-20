@@ -10,73 +10,191 @@ service cloud.firestore {
       return request.auth.token.email;
     }
 
-    function hasUserDoc() {
+    function isCallerEmailMatch(val) {
+      return val is string && (
+        val == getUserEmail() ||
+        val.trim().lower() == getUserEmail().trim().lower()
+      );
+    }
+
+    function isCallerEmailInList(emailList) {
+      return emailList is list && (
+        getUserEmail() in emailList ||
+        getUserEmail().lower() in emailList
+      );
+    }
+
+    function isUserOwner(userId) {
+      return isAuthenticated() && (
+        getUserEmail() == userId ||
+        getUserEmail().lower() == userId.lower() ||
+        request.auth.uid == userId
+      );
+    }
+
+    function hasEmployeeDocExact(companyId) {
+      return exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail()));
+    }
+
+    function hasEmployeeDocLower(companyId) {
+      return getUserEmail().lower() != getUserEmail() &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail().lower()));
+    }
+
+    function hasEmployeeDocUid(companyId) {
+      return exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(request.auth.uid));
+    }
+
+    function hasAnyEmployeeDoc(companyId) {
+      return hasEmployeeDocExact(companyId) ||
+        hasEmployeeDocLower(companyId) ||
+        hasEmployeeDocUid(companyId);
+    }
+
+    function hasUserDocExact() {
       return exists(/databases/$(database)/documents/users/$(getUserEmail()));
     }
 
-    function getUserDoc() {
-      return get(/databases/$(database)/documents/users/$(getUserEmail()));
+    function hasUserDocLower() {
+      return getUserEmail().lower() != getUserEmail() &&
+        exists(/databases/$(database)/documents/users/$(getUserEmail().lower()));
     }
 
-    function hasUserDocByUid() {
+    function hasUserDocUid() {
       return exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
-    function getUserDocByUid() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid));
+    function isAdminRoleValue(roleVal) {
+      return roleVal is string &&
+        roleVal.trim().lower() in ['admin', 'owner', 'superadmin', 'administrator', 'pemilik'];
     }
 
-    function userDocMatchesCompany(companyId) {
+    function isActiveEmployeeData(empData) {
+      let s = empData.get('status', 'active');
+      return s == null || (s is string && s.trim().lower() in ['active', 'aktif', '']);
+    }
+
+    function isEmployeeAdminData(empData) {
+      let r = empData.get('role', '');
+      return isActiveEmployeeData(empData) && isAdminRoleValue(r);
+    }
+
+    function isCompanyCreator(companyId) {
+      return isAuthenticated() &&
+        exists(/databases/$(database)/documents/companies/$(companyId)) && (
+          isCallerEmailMatch(get(/databases/$(database)/documents/companies/$(companyId)).data.get('createdBy', '')) ||
+          isCallerEmailMatch(get(/databases/$(database)/documents/companies/$(companyId)).data.get('ownerEmail', '')) ||
+          get(/databases/$(database)/documents/companies/$(companyId)).data.get('createdBy', '') == request.auth.uid
+        );
+    }
+
+    function isEmployeeAdminOrActiveCreator(companyId, empData) {
+      let r = empData.get('role', '');
+      return isEmployeeAdminData(empData) || (
+        isActiveEmployeeData(empData) &&
+        (r == null || (r is string && r.trim() == '')) &&
+        isCompanyCreator(companyId)
+      );
+    }
+
+    function userDataMatchesActiveCompany(userData, companyId) {
+      return isActiveEmployeeData(userData) && (
+        userData.get('idCompany', '') == companyId ||
+        userData.get('companyId', '') == companyId ||
+        userData.get('company_id', '') == companyId ||
+        userData.get('companyID', '') == companyId ||
+        userData.get('idPerusahaan', '') == companyId ||
+        userData.get('idperusahaan', '') == companyId ||
+        (userData.get('company', '') is string && userData.get('company', '') == companyId) ||
+        ('company' in userData && userData.company is map && (
+          userData.company.get('id', '') == companyId ||
+          userData.company.get('companyId', '') == companyId
+        ))
+      );
+    }
+
+    function isActiveUserDocMember(companyId) {
       return (
-        hasUserDoc() && (
-          getUserDoc().data.get('idCompany', '') == companyId ||
-          getUserDoc().data.get('companyId', '') == companyId
-        )
+        hasUserDocExact() &&
+        userDataMatchesActiveCompany(get(/databases/$(database)/documents/users/$(getUserEmail())).data, companyId)
       ) || (
-        hasUserDocByUid() && (
-          getUserDocByUid().data.get('idCompany', '') == companyId ||
-          getUserDocByUid().data.get('companyId', '') == companyId
-        )
+        hasUserDocLower() &&
+        userDataMatchesActiveCompany(get(/databases/$(database)/documents/users/$(getUserEmail().lower())).data, companyId)
+      ) || (
+        hasUserDocUid() &&
+        userDataMatchesActiveCompany(get(/databases/$(database)/documents/users/$(request.auth.uid)).data, companyId)
+      );
+    }
+
+    function isActiveUserDocAdmin(companyId) {
+      return (
+        hasUserDocExact() &&
+        userDataMatchesActiveCompany(get(/databases/$(database)/documents/users/$(getUserEmail())).data, companyId) &&
+        isAdminRoleValue(get(/databases/$(database)/documents/users/$(getUserEmail())).data.get('role', ''))
+      ) || (
+        hasUserDocLower() &&
+        userDataMatchesActiveCompany(get(/databases/$(database)/documents/users/$(getUserEmail().lower())).data, companyId) &&
+        isAdminRoleValue(get(/databases/$(database)/documents/users/$(getUserEmail().lower())).data.get('role', ''))
+      ) || (
+        hasUserDocUid() &&
+        userDataMatchesActiveCompany(get(/databases/$(database)/documents/users/$(request.auth.uid)).data, companyId) &&
+        isAdminRoleValue(get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('role', ''))
       );
     }
 
     function isCompanyMember(companyId) {
       return isAuthenticated() && (
-        exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())) ||
-        userDocMatchesCompany(companyId)
+        (
+          hasEmployeeDocExact(companyId) &&
+          isActiveEmployeeData(get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data)
+        ) || (
+          hasEmployeeDocLower(companyId) &&
+          isActiveEmployeeData(get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail().lower())).data)
+        ) || (
+          hasEmployeeDocUid(companyId) &&
+          isActiveEmployeeData(get(/databases/$(database)/documents/companies/$(companyId)/employees/$(request.auth.uid)).data)
+        ) || (
+          !hasAnyEmployeeDoc(companyId) && (
+            isCompanyCreator(companyId) ||
+            isActiveUserDocMember(companyId)
+          )
+        )
       );
     }
 
     function isCompanyAdmin(companyId) {
       return isAuthenticated() && (
         (
-          exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())) &&
-          get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data.role == "admin" &&
-          get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data.status == "active"
-        ) ||
-        (
-          hasUserDoc() &&
-          (getUserDoc().data.get('idCompany', '') == companyId || getUserDoc().data.get('companyId', '') == companyId) &&
-          getUserDoc().data.get('role', '') == "admin"
-        ) ||
-        (
-          hasUserDocByUid() &&
-          (getUserDocByUid().data.get('idCompany', '') == companyId || getUserDocByUid().data.get('companyId', '') == companyId) &&
-          getUserDocByUid().data.get('role', '') == "admin"
+          hasEmployeeDocExact(companyId) &&
+          isEmployeeAdminOrActiveCreator(companyId, get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data)
+        ) || (
+          hasEmployeeDocLower(companyId) &&
+          isEmployeeAdminOrActiveCreator(companyId, get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail().lower())).data)
+        ) || (
+          hasEmployeeDocUid(companyId) &&
+          isEmployeeAdminOrActiveCreator(companyId, get(/databases/$(database)/documents/companies/$(companyId)/employees/$(request.auth.uid)).data)
+        ) || (
+          !hasAnyEmployeeDoc(companyId) && (
+            isCompanyCreator(companyId) ||
+            isActiveUserDocAdmin(companyId)
+          )
         )
       );
     }
 
-    function isOwnTelemetryWrite(companyId) {
-      return isCompanyMember(companyId) &&
-        request.resource.data.companyId == companyId &&
-        request.resource.data.userId == request.auth.uid;
+    function isCompanyOwner(companyId) {
+      return isCompanyAdmin(companyId) && isCompanyCreator(companyId);
     }
 
-    function isProjectPic(companyId, projectId) {
+    function isOwnTelemetryWrite(companyId) {
       return isCompanyMember(companyId) &&
-        exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
-        (getUserEmail() in get(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)).data.picEmails);
+        request.resource.data.get('companyId', '') == companyId &&
+        request.resource.data.get('userId', '') == request.auth.uid;
+    }
+
+    function isOwnExistingTelemetryDoc(prev) {
+      let prevUid = prev.get('userId', '');
+      return prevUid == request.auth.uid || prevUid == '';
     }
 
     function isServerTimestamp(val) {
@@ -90,6 +208,163 @@ service cloud.firestore {
 
     function isValidNullableString(val, maxLen) {
       return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidStorageNumber(val) {
+      return val is number && val >= -1000000000 && val <= 10000000000000;
+    }
+
+    function getNumericCredit(docData, primaryKey, fallbackKey) {
+      return primaryKey in docData && docData[primaryKey] is number
+        ? docData[primaryKey]
+        : (fallbackKey in docData && docData[fallbackKey] is number ? docData[fallbackKey] : 0);
+    }
+
+    function isValidUserSelfCreate(data) {
+      return data.keys().size() > 0 &&
+        data.keys().hasOnly([
+          'email', 'username', 'namaKaryawan', 'noTelp', 'noWA',
+          'alamatLoc', 'description', 'attachmentUrl', 'photoURL', 'foto',
+          'shareLoc', 'backupFormat', 'mitsu_target_lang', 'claimed_mitsu_bonus',
+          'usedStorage', 'mitsu_storage', 'max_storage',
+          'free_credits_remaining', 'paid_credits_remaining', 'credit_wallet',
+          'updatedAt'
+        ]) &&
+        (!('email' in data) || (data.email is string && isCallerEmailMatch(data.email) && data.email.size() <= 254)) &&
+        (!('username' in data) || isValidNullableString(data.username, 150)) &&
+        (!('namaKaryawan' in data) || isValidNullableString(data.namaKaryawan, 150)) &&
+        (!('noTelp' in data) || isValidNullableString(data.noTelp, 50)) &&
+        (!('noWA' in data) || isValidNullableString(data.noWA, 50)) &&
+        (!('alamatLoc' in data) || isValidNullableString(data.alamatLoc, 500)) &&
+        (!('description' in data) || isValidNullableString(data.description, 2000)) &&
+        (!('attachmentUrl' in data) || isValidNullableString(data.attachmentUrl, 2048)) &&
+        (!('photoURL' in data) || isValidNullableString(data.photoURL, 2048)) &&
+        (!('foto' in data) || isValidNullableString(data.foto, 2048)) &&
+        (!('shareLoc' in data) || data.shareLoc is bool) &&
+        (!('backupFormat' in data) || (data.backupFormat is string && data.backupFormat in ['Excel', 'PNG', 'PDF'])) &&
+        (!('mitsu_target_lang' in data) || (data.mitsu_target_lang is string && data.mitsu_target_lang.size() > 0 && data.mitsu_target_lang.size() <= 10)) &&
+        (!('claimed_mitsu_bonus' in data) || data.claimed_mitsu_bonus == true) &&
+        (!('usedStorage' in data) || (data.usedStorage is number && data.usedStorage >= 0 && data.usedStorage <= 10000000000000)) &&
+        (!('mitsu_storage' in data) || (data.mitsu_storage is number && data.mitsu_storage >= 0 && data.mitsu_storage <= 10000000000000)) &&
+        (!('max_storage' in data) || (data.max_storage is int && data.max_storage == 104857600)) &&
+        (!('free_credits_remaining' in data) || (data.free_credits_remaining is int && data.free_credits_remaining >= 0 && data.free_credits_remaining <= 300)) &&
+        (!('paid_credits_remaining' in data) || (data.paid_credits_remaining is int && data.paid_credits_remaining == 0)) &&
+        (!('credit_wallet' in data) || (data.credit_wallet is string && data.credit_wallet in ['free', 'paid'])) &&
+        (!('updatedAt' in data) || isServerTimestamp(data.updatedAt));
+    }
+
+    function isValidUserSelfUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevPaid = getNumericCredit(prev, 'paid_credits_remaining', 'paidCredits');
+      let prevFree = getNumericCredit(prev, 'free_credits_remaining', 'freeCredits');
+      let freeBonusAllowance = prev.get('claimed_mitsu_bonus', false) == true ? 0 : 300;
+      return affected.hasOnly([
+          'email', 'username', 'namaKaryawan', 'noTelp', 'noWA',
+          'alamatLoc', 'description', 'attachmentUrl', 'photoURL', 'foto',
+          'shareLoc', 'backupFormat', 'mitsu_target_lang', 'claimed_mitsu_bonus',
+          'usedStorage', 'mitsu_storage', 'max_storage',
+          'free_credits_remaining', 'paid_credits_remaining', 'credit_wallet',
+          'careerStats', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['email']) || ('email' in data && data.email is string && isCallerEmailMatch(data.email) && data.email.size() <= 254)) &&
+        (!affected.hasAny(['username']) || ('username' in data && isValidNullableString(data.username, 150))) &&
+        (!affected.hasAny(['namaKaryawan']) || ('namaKaryawan' in data && isValidNullableString(data.namaKaryawan, 150))) &&
+        (!affected.hasAny(['noTelp']) || ('noTelp' in data && isValidNullableString(data.noTelp, 50))) &&
+        (!affected.hasAny(['noWA']) || ('noWA' in data && isValidNullableString(data.noWA, 50))) &&
+        (!affected.hasAny(['alamatLoc']) || ('alamatLoc' in data && isValidNullableString(data.alamatLoc, 500))) &&
+        (!affected.hasAny(['description']) || ('description' in data && isValidNullableString(data.description, 2000))) &&
+        (!affected.hasAny(['attachmentUrl']) || ('attachmentUrl' in data && isValidNullableString(data.attachmentUrl, 2048))) &&
+        (!affected.hasAny(['photoURL']) || ('photoURL' in data && isValidNullableString(data.photoURL, 2048))) &&
+        (!affected.hasAny(['foto']) || ('foto' in data && isValidNullableString(data.foto, 2048))) &&
+        (!affected.hasAny(['shareLoc']) || ('shareLoc' in data && data.shareLoc is bool)) &&
+        (!affected.hasAny(['backupFormat']) || ('backupFormat' in data && data.backupFormat is string && data.backupFormat in ['Excel', 'PNG', 'PDF'])) &&
+        (!affected.hasAny(['mitsu_target_lang']) || ('mitsu_target_lang' in data && data.mitsu_target_lang is string && data.mitsu_target_lang.size() > 0 && data.mitsu_target_lang.size() <= 10)) &&
+        (!affected.hasAny(['claimed_mitsu_bonus']) || ('claimed_mitsu_bonus' in data && data.claimed_mitsu_bonus == true)) &&
+        (!affected.hasAny(['usedStorage']) || ('usedStorage' in data && isValidStorageNumber(data.usedStorage))) &&
+        (!affected.hasAny(['mitsu_storage']) || ('mitsu_storage' in data && isValidStorageNumber(data.mitsu_storage))) &&
+        (!affected.hasAny(['max_storage']) || (
+          !('max_storage' in prev) &&
+          !('maxStorage' in prev) &&
+          'max_storage' in data &&
+          data.max_storage is int &&
+          data.max_storage == 104857600
+        )) &&
+        (!affected.hasAny(['free_credits_remaining']) || (
+          'free_credits_remaining' in data &&
+          data.free_credits_remaining is int &&
+          data.free_credits_remaining >= 0 &&
+          data.free_credits_remaining <= prevFree + freeBonusAllowance
+        )) &&
+        (!affected.hasAny(['paid_credits_remaining']) || (
+          'paid_credits_remaining' in data &&
+          data.paid_credits_remaining is int &&
+          data.paid_credits_remaining >= 0 &&
+          data.paid_credits_remaining <= prevPaid
+        )) &&
+        (!affected.hasAny(['credit_wallet']) || ('credit_wallet' in data && data.credit_wallet is string && data.credit_wallet in ['free', 'paid'])) &&
+        (!affected.hasAny(['careerStats']) || ('careerStats' in data && data.careerStats is map && data.careerStats.size() <= 50)) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function senderDocPaidTransferMatches(senderDocId, delta) {
+      let beforeData = get(/databases/$(database)/documents/users/$(senderDocId)).data;
+      let afterData = getAfter(/databases/$(database)/documents/users/$(senderDocId)).data;
+      let beforeBal = getNumericCredit(beforeData, 'paid_credits_remaining', 'paidCredits');
+      let afterBal = 'paid_credits_remaining' in afterData && afterData.paid_credits_remaining is int
+        ? afterData.paid_credits_remaining
+        : -1;
+      return afterBal >= 0 && beforeBal - afterBal == delta;
+    }
+
+    function senderPaidTransferMatches(delta) {
+      return (
+        exists(/databases/$(database)/documents/users/$(getUserEmail())) &&
+        senderDocPaidTransferMatches(getUserEmail(), delta)
+      ) || (
+        getUserEmail().lower() != getUserEmail() &&
+        exists(/databases/$(database)/documents/users/$(getUserEmail().lower())) &&
+        senderDocPaidTransferMatches(getUserEmail().lower(), delta)
+      );
+    }
+
+    function isValidCreditTransferReceive(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevBal = getNumericCredit(prev, 'paid_credits_remaining', 'paidCredits');
+      return affected.hasOnly(['paid_credits_remaining', 'updatedAt']) &&
+        affected.hasAll(['paid_credits_remaining', 'updatedAt']) &&
+        'paid_credits_remaining' in data &&
+        data.paid_credits_remaining is int &&
+        data.paid_credits_remaining - prevBal >= 3000 &&
+        'updatedAt' in data &&
+        isServerTimestamp(data.updatedAt) &&
+        senderPaidTransferMatches(data.paid_credits_remaining - prevBal);
+    }
+
+    function isValidAdminUserStatusUpdate(userId, data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevCompany = prev.get('idCompany', '');
+      let nextCompany = data.get('idCompany', '');
+      return affected.hasOnly(['status', 'idCompany', 'updatedAt']) &&
+        'status' in data && data.status is string &&
+        'updatedAt' in data && isServerTimestamp(data.updatedAt) &&
+        (
+          (
+            data.status == 'fired' &&
+            data.get('idCompany', null) == null &&
+            prevCompany is string && prevCompany.size() > 0 &&
+            isCompanyAdmin(prevCompany)
+          ) || (
+            data.status == 'active' &&
+            nextCompany is string && nextCompany.size() > 0 &&
+            isCompanyAdmin(nextCompany) &&
+            (
+              exists(/databases/$(database)/documents/companies/$(nextCompany)/employees/$(userId)) ||
+              exists(/databases/$(database)/documents/companies/$(nextCompany)/employees/$(userId.lower())) ||
+              (prev.get('alamatEmail', '') is string && prev.get('alamatEmail', '').size() > 0 &&
+               exists(/databases/$(database)/documents/companies/$(nextCompany)/employees/$(prev.get('alamatEmail', ''))))
+            )
+          )
+        );
     }
 
     function isValidLokasiMap(lokasi) {
@@ -112,23 +387,526 @@ service cloud.firestore {
         (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
     }
 
+    function isValidMitsuAiMessage(docId, data) {
+      return data.keys().hasOnly([
+          'id', 'text', 'isUser', 'createdAt', 'isSummary', 'isClaimCard', 'creditCost'
+        ]) &&
+        data.keys().hasAll(['id', 'text', 'isUser', 'createdAt']) &&
+        data.id is string && data.id == docId && data.id.size() > 0 && data.id.size() <= 150 &&
+        data.text is string && data.text.size() <= 50000 &&
+        data.isUser is bool &&
+        isValidDateOrTimestamp(data.createdAt) &&
+        (!('isSummary' in data) || data.isSummary is bool) &&
+        (!('isClaimCard' in data) || data.isClaimCard is bool) &&
+        (!('creditCost' in data) || data.creditCost == null || (data.creditCost is int && data.creditCost >= 0 && data.creditCost <= 1000000));
+    }
+
+    function isValidTokenLogCreate(userId, data) {
+      return (
+        isUserOwner(userId) &&
+        data.keys().hasOnly([
+          'type', 'amount', 'credit_wallet', 'transactionId',
+          'receivedTo', 'receivedToUid', 'timestamp', 'createdAt'
+        ]) &&
+        data.keys().hasAll(['type', 'amount', 'timestamp', 'createdAt']) &&
+        data.type is string && data.type in ['transfer', 'topup', 'bonus', 'translate', 'summary', 'usage'] &&
+        data.amount is int && data.amount > 0 && data.amount <= 100000000 &&
+        (!('credit_wallet' in data) || (data.credit_wallet is string && data.credit_wallet in ['free', 'paid'])) &&
+        (!('transactionId' in data) || (data.transactionId is string && data.transactionId.size() <= 150)) &&
+        (!('receivedTo' in data) || (data.receivedTo is string && data.receivedTo.size() <= 150)) &&
+        (!('receivedToUid' in data) || (data.receivedToUid is string && data.receivedToUid.size() <= 254)) &&
+        isServerTimestamp(data.timestamp) &&
+        isServerTimestamp(data.createdAt)
+      ) || (
+        !isUserOwner(userId) &&
+        data.keys().hasOnly([
+          'type', 'sender', 'senderUid', 'amount', 'credit_wallet',
+          'transactionId', 'timestamp', 'createdAt'
+        ]) &&
+        data.keys().hasAll([
+          'type', 'sender', 'senderUid', 'amount', 'credit_wallet',
+          'transactionId', 'timestamp', 'createdAt'
+        ]) &&
+        data.type == 'receive' &&
+        data.sender is string && data.sender.size() <= 150 &&
+        data.senderUid is string && (data.senderUid == request.auth.uid || isCallerEmailMatch(data.senderUid)) &&
+        data.amount is int && data.amount >= 3000 && data.amount <= 100000000 &&
+        data.credit_wallet == 'paid' &&
+        data.transactionId is string && data.transactionId.size() > 0 && data.transactionId.size() <= 150 &&
+        isServerTimestamp(data.timestamp) &&
+        isServerTimestamp(data.createdAt)
+      );
+    }
+
     function isValidContactCallLog(data) {
       return data.keys().hasOnly(['targetPhone', 'callerName', 'callerEmail', 'timestamp']) &&
         data.keys().hasAll(['targetPhone', 'callerName', 'callerEmail', 'timestamp']) &&
         data.targetPhone is string && data.targetPhone.size() > 0 && data.targetPhone.size() <= 50 &&
         data.callerName is string && data.callerName.size() <= 150 &&
-        data.callerEmail is string && data.callerEmail == getUserEmail() && data.callerEmail.size() <= 254 &&
+        data.callerEmail is string && isCallerEmailMatch(data.callerEmail) && data.callerEmail.size() <= 254 &&
         isServerTimestamp(data.timestamp);
     }
 
+    function isValidCompanyMetadataUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'chatStorage', 'staffStorage', 'eventStorage', 'mitsu_storage', 'usedStorage', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['chatStorage']) || ('chatStorage' in data && isValidStorageNumber(data.chatStorage))) &&
+        (!affected.hasAny(['staffStorage']) || ('staffStorage' in data && isValidStorageNumber(data.staffStorage))) &&
+        (!affected.hasAny(['eventStorage']) || ('eventStorage' in data && isValidStorageNumber(data.eventStorage))) &&
+        (!affected.hasAny(['mitsu_storage']) || ('mitsu_storage' in data && isValidStorageNumber(data.mitsu_storage))) &&
+        (!affected.hasAny(['usedStorage']) || ('usedStorage' in data && isValidStorageNumber(data.usedStorage))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isValidCompanyAdminUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevTotal = ('totalEmployees' in prev && prev.totalEmployees is int) ? prev.totalEmployees : 0;
+      return (
+        affected.hasOnly(['bio', 'description', 'keterangan', 'updatedAt']) &&
+        (!affected.hasAny(['bio']) || ('bio' in data && isValidNullableString(data.bio, 2000))) &&
+        (!affected.hasAny(['description']) || ('description' in data && isValidNullableString(data.description, 2000))) &&
+        (!affected.hasAny(['keterangan']) || ('keterangan' in data && isValidNullableString(data.keterangan, 2000))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)))
+      ) || (
+        affected.hasOnly(['vlinkedTrial', 'max_devices', 'total_devices']) &&
+        !('vlinkedTrial' in prev) &&
+        prev.get('max_devices', 0) == 0 &&
+        data.get('max_devices', 0) == 3 &&
+        data.get('total_devices', -1) == 0 &&
+        'vlinkedTrial' in data &&
+        isServerTimestamp(data.vlinkedTrial)
+      ) || (
+        affected.hasOnly(['totalEmployees']) &&
+        'totalEmployees' in data &&
+        data.totalEmployees is int &&
+        data.totalEmployees >= 0 &&
+        data.totalEmployees <= 100000 &&
+        math.abs(data.totalEmployees - prevTotal) == 1
+      );
+    }
+
+    function isValidChatRoomCreate(chatId, data) {
+      return data.keys().size() > 0 &&
+        data.keys().hasOnly([
+          'chatId', 'name', 'photoUrl', 'isPrivate', 'isDefault',
+          'collaborators', 'collaboratorIds', 'link',
+          'createdBy', 'createdByName', 'createdAt', 'updatedAt',
+          'lastMessage', 'type', 'roomStorage'
+        ]) &&
+        (!('chatId' in data) || (data.chatId is string && data.chatId == chatId && data.chatId.size() <= 150)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 150)) &&
+        (!('photoUrl' in data) || isValidNullableString(data.photoUrl, 2048)) &&
+        (!('isPrivate' in data) || data.isPrivate is bool) &&
+        (!('isDefault' in data) || data.isDefault is bool) &&
+        (!('collaborators' in data) || (data.collaborators is list && data.collaborators.size() <= 500)) &&
+        (!('collaboratorIds' in data) || (data.collaboratorIds is list && data.collaboratorIds.size() <= 1500)) &&
+        (!('link' in data) || isValidNullableString(data.link, 2048)) &&
+        (!('createdBy' in data) || (data.createdBy is string && data.createdBy.size() <= 254)) &&
+        (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt)) &&
+        (!('lastMessage' in data) || data.lastMessage == null || data.lastMessage is map) &&
+        (!('type' in data) || (data.type is string && data.type.size() <= 50)) &&
+        (!('roomStorage' in data) || isValidStorageNumber(data.roomStorage));
+    }
+
+    function isValidChatRoomUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'name', 'photoUrl', 'isPrivate', 'collaborators', 'collaboratorIds',
+          'link', 'lastMessage', 'roomStorage', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['name']) || ('name' in data && data.name is string && data.name.size() <= 150)) &&
+        (!affected.hasAny(['photoUrl']) || ('photoUrl' in data && isValidNullableString(data.photoUrl, 2048))) &&
+        (!affected.hasAny(['isPrivate']) || ('isPrivate' in data && data.isPrivate is bool)) &&
+        (!affected.hasAny(['collaborators']) || ('collaborators' in data && data.collaborators is list && data.collaborators.size() <= 500)) &&
+        (!affected.hasAny(['collaboratorIds']) || ('collaboratorIds' in data && data.collaboratorIds is list && data.collaboratorIds.size() <= 1500)) &&
+        (!affected.hasAny(['link']) || ('link' in data && isValidNullableString(data.link, 2048))) &&
+        (!affected.hasAny(['lastMessage']) || ('lastMessage' in data && (data.lastMessage == null || data.lastMessage is map))) &&
+        (!affected.hasAny(['roomStorage']) || ('roomStorage' in data && isValidStorageNumber(data.roomStorage))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isValidChatMessageCreate(data) {
+      return data.keys().hasOnly([
+          'authorId', 'authorName', 'authorEmail', 'authorPhoto',
+          'createdAt', 'text', 'type', 'metadata', 'uri', 'name', 'size', 'mimeType'
+        ]) &&
+        data.keys().hasAll(['authorId', 'authorName', 'authorEmail', 'createdAt', 'type']) &&
+        data.authorId is string && data.authorId.size() > 0 && data.authorId.size() <= 254 &&
+        data.authorName is string && data.authorName.size() <= 150 &&
+        data.authorEmail is string && (data.authorEmail == '' || isCallerEmailMatch(data.authorEmail)) && data.authorEmail.size() <= 254 &&
+        (!('authorPhoto' in data) || isValidNullableString(data.authorPhoto, 2048)) &&
+        isServerTimestamp(data.createdAt) &&
+        data.type is string && data.type in ['text', 'custom', 'image', 'file', 'video', 'audio'] &&
+        (!('text' in data) || (data.text is string && data.text.size() <= 10000)) &&
+        (!('uri' in data) || (data.uri is string && data.uri.size() <= 2048)) &&
+        (!('name' in data) || (data.name is string && data.name.size() <= 256)) &&
+        (!('size' in data) || (data.size is number && data.size >= 0 && data.size <= 1000000000)) &&
+        (!('mimeType' in data) || isValidNullableString(data.mimeType, 100)) &&
+        (!('metadata' in data) || data.metadata == null || data.metadata is map);
+    }
+
+    function isValidChatMessageUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'metadata', 'translateEn', 'translateId', 'translateJa', 'translateZh',
+          'translateKo', 'translateMs', 'translateAr', 'translateEs', 'translateFr', 'translateDe'
+        ]) &&
+        (!affected.hasAny(['metadata']) || ('metadata' in data && data.metadata is map)) &&
+        (!affected.hasAny(['translateEn']) || ('translateEn' in data && data.translateEn is string && data.translateEn.size() <= 10000)) &&
+        (!affected.hasAny(['translateId']) || ('translateId' in data && data.translateId is string && data.translateId.size() <= 10000)) &&
+        (!affected.hasAny(['translateJa']) || ('translateJa' in data && data.translateJa is string && data.translateJa.size() <= 10000)) &&
+        (!affected.hasAny(['translateZh']) || ('translateZh' in data && data.translateZh is string && data.translateZh.size() <= 10000)) &&
+        (!affected.hasAny(['translateKo']) || ('translateKo' in data && data.translateKo is string && data.translateKo.size() <= 10000)) &&
+        (!affected.hasAny(['translateMs']) || ('translateMs' in data && data.translateMs is string && data.translateMs.size() <= 10000)) &&
+        (!affected.hasAny(['translateAr']) || ('translateAr' in data && data.translateAr is string && data.translateAr.size() <= 10000)) &&
+        (!affected.hasAny(['translateEs']) || ('translateEs' in data && data.translateEs is string && data.translateEs.size() <= 10000)) &&
+        (!affected.hasAny(['translateFr']) || ('translateFr' in data && data.translateFr is string && data.translateFr.size() <= 10000)) &&
+        (!affected.hasAny(['translateDe']) || ('translateDe' in data && data.translateDe is string && data.translateDe.size() <= 10000));
+    }
+
+    function isValidEventCreate(companyId, data) {
+      return data.keys().hasOnly([
+          'title', 'location', 'link', 'date', 'timerStart', 'timerStop',
+          'color', 'collaborators', 'isDone', 'doneDate',
+          'companyId', 'fileId', 'attachmentUrl', 'fileName',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['title', 'companyId', 'updatedAt']) &&
+        data.companyId is string && data.companyId == companyId &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        (!('location' in data) || isValidNullableString(data.location, 500)) &&
+        (!('link' in data) || isValidNullableString(data.link, 2048)) &&
+        (!('date' in data) || data.date == null || isValidDateOrTimestamp(data.date)) &&
+        (!('timerStart' in data) || isValidNullableString(data.timerStart, 20)) &&
+        (!('timerStop' in data) || isValidNullableString(data.timerStop, 20)) &&
+        (!('color' in data) || isValidNullableString(data.color, 50)) &&
+        (!('collaborators' in data) || (data.collaborators is list && data.collaborators.size() <= 500)) &&
+        (!('isDone' in data) || data.isDone is bool) &&
+        (!('doneDate' in data) || data.doneDate == null || isValidDateOrTimestamp(data.doneDate)) &&
+        (!('fileId' in data) || isValidNullableString(data.fileId, 256)) &&
+        (!('attachmentUrl' in data) || isValidNullableString(data.attachmentUrl, 2048)) &&
+        (!('fileName' in data) || isValidNullableString(data.fileName, 256)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        isServerTimestamp(data.updatedAt);
+    }
+
+    function isValidEventUpdate(companyId, data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'title', 'location', 'link', 'date', 'timerStart', 'timerStop',
+          'color', 'collaborators', 'isDone', 'doneDate',
+          'companyId', 'fileId', 'attachmentUrl', 'fileName',
+          'updatedAt'
+        ]) &&
+        (!affected.hasAny(['companyId']) || ('companyId' in data && data.companyId is string && data.companyId == companyId)) &&
+        (!affected.hasAny(['title']) || ('title' in data && data.title is string && data.title.size() > 0 && data.title.size() <= 200)) &&
+        (!affected.hasAny(['location']) || ('location' in data && isValidNullableString(data.location, 500))) &&
+        (!affected.hasAny(['link']) || ('link' in data && isValidNullableString(data.link, 2048))) &&
+        (!affected.hasAny(['date']) || ('date' in data && (data.date == null || isValidDateOrTimestamp(data.date)))) &&
+        (!affected.hasAny(['timerStart']) || ('timerStart' in data && isValidNullableString(data.timerStart, 20))) &&
+        (!affected.hasAny(['timerStop']) || ('timerStop' in data && isValidNullableString(data.timerStop, 20))) &&
+        (!affected.hasAny(['color']) || ('color' in data && isValidNullableString(data.color, 50))) &&
+        (!affected.hasAny(['collaborators']) || ('collaborators' in data && data.collaborators is list && data.collaborators.size() <= 500)) &&
+        (!affected.hasAny(['isDone']) || ('isDone' in data && data.isDone is bool)) &&
+        (!affected.hasAny(['doneDate']) || ('doneDate' in data && (data.doneDate == null || isValidDateOrTimestamp(data.doneDate)))) &&
+        (!affected.hasAny(['fileId']) || ('fileId' in data && isValidNullableString(data.fileId, 256))) &&
+        (!affected.hasAny(['attachmentUrl']) || ('attachmentUrl' in data && isValidNullableString(data.attachmentUrl, 2048))) &&
+        (!affected.hasAny(['fileName']) || ('fileName' in data && isValidNullableString(data.fileName, 256))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isValidEmployeeLocationCreate(companyId, data) {
+      return data.keys().hasOnly([
+          'company_id', 'uid', 'employee_id', 'device_id',
+          'latitude', 'longitude', 'altitude', 'address',
+          'created_at', 'updated_at'
+        ]) &&
+        data.keys().hasAll([
+          'company_id', 'uid', 'employee_id', 'device_id',
+          'latitude', 'longitude', 'address', 'created_at', 'updated_at'
+        ]) &&
+        data.company_id is string && data.company_id == companyId &&
+        data.uid is string && data.uid.size() > 0 && data.uid.size() <= 254 &&
+        (data.uid == request.auth.uid || isCallerEmailMatch(data.uid)) &&
+        data.employee_id is string && data.employee_id.size() > 0 && data.employee_id.size() <= 254 &&
+        data.device_id is string && data.device_id.size() <= 256 &&
+        data.latitude is number && data.latitude >= -90 && data.latitude <= 90 &&
+        data.longitude is number && data.longitude >= -180 && data.longitude <= 180 &&
+        (!('altitude' in data) || data.altitude == null || data.altitude is number) &&
+        data.address is string && data.address.size() <= 1000 &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidFaceIdCreate(data) {
+      return data.keys().hasOnly(['userEmail', 'status', 'createdAt', 'faceVector', 'images']) &&
+        data.keys().hasAll(['userEmail', 'status', 'faceVector', 'images']) &&
+        data.userEmail is string && isCallerEmailMatch(data.userEmail) && data.userEmail.size() <= 254 &&
+        data.status is string && data.status == 'active' &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        data.faceVector is list && data.faceVector.size() > 0 && data.faceVector.size() <= 1024 &&
+        data.images is list && data.images.size() > 0 && data.images.size() <= 10;
+    }
+
+    function isValidFaceIdUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly(['userEmail', 'status', 'createdAt', 'faceVector', 'images']) &&
+        (!affected.hasAny(['userEmail']) || ('userEmail' in data && data.userEmail is string && isCallerEmailMatch(data.userEmail) && data.userEmail.size() <= 254)) &&
+        (!affected.hasAny(['status']) || ('status' in data && data.status is string && data.status == 'active')) &&
+        (!affected.hasAny(['createdAt']) || ('createdAt' in data && isValidDateOrTimestamp(data.createdAt))) &&
+        (!affected.hasAny(['faceVector']) || ('faceVector' in data && data.faceVector is list && data.faceVector.size() > 0 && data.faceVector.size() <= 1024)) &&
+        (!affected.hasAny(['images']) || ('images' in data && data.images is list && data.images.size() > 0 && data.images.size() <= 10));
+    }
+
+    function isValidShiftCreate(companyId, data) {
+      return data.keys().size() > 0 &&
+        data.keys().hasOnly([
+          'name', 'startTime', 'endTime', 'tolerance', 'lateTolerance',
+          'color', 'isActive', 'companyId', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['name', 'startTime', 'endTime']) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 150 &&
+        data.startTime is string && data.startTime.size() > 0 && data.startTime.size() <= 20 &&
+        data.endTime is string && data.endTime.size() > 0 && data.endTime.size() <= 20 &&
+        (!('tolerance' in data) || (data.tolerance is int && data.tolerance >= 0 && data.tolerance <= 1440)) &&
+        (!('lateTolerance' in data) || (data.lateTolerance is int && data.lateTolerance >= 0 && data.lateTolerance <= 1440)) &&
+        (!('color' in data) || isValidNullableString(data.color, 50)) &&
+        (!('isActive' in data) || data.isActive is bool) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId == companyId)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidShiftUpdate(companyId, data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'name', 'startTime', 'endTime', 'tolerance', 'lateTolerance',
+          'color', 'isActive', 'companyId', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['name']) || ('name' in data && data.name is string && data.name.size() > 0 && data.name.size() <= 150)) &&
+        (!affected.hasAny(['startTime']) || ('startTime' in data && data.startTime is string && data.startTime.size() > 0 && data.startTime.size() <= 20)) &&
+        (!affected.hasAny(['endTime']) || ('endTime' in data && data.endTime is string && data.endTime.size() > 0 && data.endTime.size() <= 20)) &&
+        (!affected.hasAny(['tolerance']) || ('tolerance' in data && data.tolerance is int && data.tolerance >= 0 && data.tolerance <= 1440)) &&
+        (!affected.hasAny(['lateTolerance']) || ('lateTolerance' in data && data.lateTolerance is int && data.lateTolerance >= 0 && data.lateTolerance <= 1440)) &&
+        (!affected.hasAny(['color']) || ('color' in data && isValidNullableString(data.color, 50))) &&
+        (!affected.hasAny(['isActive']) || ('isActive' in data && data.isActive is bool)) &&
+        (!affected.hasAny(['companyId']) || ('companyId' in data && data.companyId is string && data.companyId == companyId)) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isValidDateOrTimestamp(data.updatedAt)));
+    }
+
+    function isValidScheduleCreate(companyId, data) {
+      return data.keys().size() > 0 &&
+        data.keys().hasOnly([
+          'type', 'shiftId', 'shiftType', 'dateMode',
+          'startTime', 'endTime', 'lateTolerance',
+          'userIds', 'collaborators', 'days',
+          'startDate', 'endDate', 'isActive',
+          'fileId', 'attachmentUrl', 'fileName',
+          'companyId', 'createdBy', 'createdAt', 'updatedAt', 'deletedAt'
+        ]) &&
+        (!('type' in data) || (data.type is string && data.type.size() <= 50)) &&
+        (!('shiftId' in data) || isValidNullableString(data.shiftId, 150)) &&
+        (!('shiftType' in data) || isValidNullableString(data.shiftType, 100)) &&
+        (!('dateMode' in data) || isValidNullableString(data.dateMode, 50)) &&
+        (!('startTime' in data) || isValidNullableString(data.startTime, 20)) &&
+        (!('endTime' in data) || isValidNullableString(data.endTime, 20)) &&
+        (!('lateTolerance' in data) || data.lateTolerance == null || (data.lateTolerance is number && data.lateTolerance >= 0 && data.lateTolerance <= 1440)) &&
+        (!('userIds' in data) || (data.userIds is list && data.userIds.size() <= 500)) &&
+        (!('collaborators' in data) || (data.collaborators is list && data.collaborators.size() <= 500)) &&
+        (!('days' in data) || (data.days is list && data.days.size() <= 7)) &&
+        (!('startDate' in data) || data.startDate == null || isValidDateOrTimestamp(data.startDate)) &&
+        (!('endDate' in data) || data.endDate == null || isValidDateOrTimestamp(data.endDate)) &&
+        (!('isActive' in data) || data.isActive is bool) &&
+        (!('fileId' in data) || isValidNullableString(data.fileId, 256)) &&
+        (!('attachmentUrl' in data) || isValidNullableString(data.attachmentUrl, 2048)) &&
+        (!('fileName' in data) || isValidNullableString(data.fileName, 256)) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId == companyId)) &&
+        (!('createdBy' in data) || isValidNullableString(data.createdBy, 254)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt)) &&
+        (!('deletedAt' in data) || data.deletedAt == null || isValidDateOrTimestamp(data.deletedAt));
+    }
+
+    function isValidScheduleUpdate(companyId, data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'type', 'shiftId', 'shiftType', 'dateMode',
+          'startTime', 'endTime', 'lateTolerance',
+          'userIds', 'collaborators', 'days',
+          'startDate', 'endDate', 'isActive',
+          'fileId', 'attachmentUrl', 'fileName',
+          'companyId', 'createdBy', 'updatedAt', 'deletedAt'
+        ]) &&
+        (!affected.hasAny(['type']) || ('type' in data && data.type is string && data.type.size() <= 50)) &&
+        (!affected.hasAny(['shiftId']) || ('shiftId' in data && isValidNullableString(data.shiftId, 150))) &&
+        (!affected.hasAny(['shiftType']) || ('shiftType' in data && isValidNullableString(data.shiftType, 100))) &&
+        (!affected.hasAny(['dateMode']) || ('dateMode' in data && isValidNullableString(data.dateMode, 50))) &&
+        (!affected.hasAny(['startTime']) || ('startTime' in data && isValidNullableString(data.startTime, 20))) &&
+        (!affected.hasAny(['endTime']) || ('endTime' in data && isValidNullableString(data.endTime, 20))) &&
+        (!affected.hasAny(['lateTolerance']) || ('lateTolerance' in data && (data.lateTolerance == null || (data.lateTolerance is number && data.lateTolerance >= 0 && data.lateTolerance <= 1440)))) &&
+        (!affected.hasAny(['userIds']) || ('userIds' in data && data.userIds is list && data.userIds.size() <= 500)) &&
+        (!affected.hasAny(['collaborators']) || ('collaborators' in data && data.collaborators is list && data.collaborators.size() <= 500)) &&
+        (!affected.hasAny(['days']) || ('days' in data && data.days is list && data.days.size() <= 7)) &&
+        (!affected.hasAny(['startDate']) || ('startDate' in data && (data.startDate == null || isValidDateOrTimestamp(data.startDate)))) &&
+        (!affected.hasAny(['endDate']) || ('endDate' in data && (data.endDate == null || isValidDateOrTimestamp(data.endDate)))) &&
+        (!affected.hasAny(['isActive']) || ('isActive' in data && data.isActive is bool)) &&
+        (!affected.hasAny(['fileId']) || ('fileId' in data && isValidNullableString(data.fileId, 256))) &&
+        (!affected.hasAny(['attachmentUrl']) || ('attachmentUrl' in data && isValidNullableString(data.attachmentUrl, 2048))) &&
+        (!affected.hasAny(['fileName']) || ('fileName' in data && isValidNullableString(data.fileName, 256))) &&
+        (!affected.hasAny(['companyId']) || ('companyId' in data && data.companyId is string && data.companyId == companyId)) &&
+        (!affected.hasAny(['createdBy']) || ((!('createdBy' in prev) || prev.createdBy == null || prev.createdBy == '') && 'createdBy' in data && isValidNullableString(data.createdBy, 254))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isValidDateOrTimestamp(data.updatedAt))) &&
+        (!affected.hasAny(['deletedAt']) || ('deletedAt' in data && (data.deletedAt == null || isValidDateOrTimestamp(data.deletedAt))));
+    }
+
+    function isValidEmployeeAdminCreate(companyId, data) {
+      return data.keys().size() > 0 &&
+        data.keys().hasOnly([
+          'email', 'userEmail', 'namaKaryawan', 'jabatan', 'position',
+          'role', 'status', 'shiftQuota', 'overtimeBalance', 'leaveBalance', 'gaji',
+          'attachmentName', 'attachmentUrl',
+          'joinDate', 'invitedAt', 'invitedBy', 'rejectedAt',
+          'activatedAt', 'activatedBy', 'deactivatedAt', 'deactivatedBy', 'reason',
+          'updatedAt'
+        ]) &&
+        (!('email' in data) || isValidNullableString(data.email, 254)) &&
+        (!('userEmail' in data) || isValidNullableString(data.userEmail, 254)) &&
+        (!('namaKaryawan' in data) || isValidNullableString(data.namaKaryawan, 150)) &&
+        (!('jabatan' in data) || isValidNullableString(data.jabatan, 150)) &&
+        (!('position' in data) || isValidNullableString(data.position, 150)) &&
+        (!('role' in data) || (
+          data.role is string &&
+          data.role in ['admin', 'staff', 'rejected'] &&
+          (data.role != 'admin' || isCompanyOwner(companyId))
+        )) &&
+        (!('status' in data) || (data.status is string && data.status in ['active', 'fired', 'rejected', 'invited', 'pending', 'inactive'])) &&
+        (!('shiftQuota' in data) || (data.shiftQuota is int && data.shiftQuota >= 0 && data.shiftQuota <= 100000)) &&
+        (!('overtimeBalance' in data) || (data.overtimeBalance is number && data.overtimeBalance >= 0 && data.overtimeBalance <= 100000)) &&
+        (!('leaveBalance' in data) || (data.leaveBalance is int && data.leaveBalance >= 0 && data.leaveBalance <= 100000)) &&
+        (!('gaji' in data) || (data.gaji is int && data.gaji >= 0 && data.gaji <= 999999999999)) &&
+        (!('attachmentName' in data) || isValidNullableString(data.attachmentName, 256)) &&
+        (!('attachmentUrl' in data) || isValidNullableString(data.attachmentUrl, 2048)) &&
+        (!('reason' in data) || isValidNullableString(data.reason, 500)) &&
+        (!('invitedBy' in data) || (data.invitedBy is string && isCallerEmailMatch(data.invitedBy) && data.invitedBy.size() <= 254)) &&
+        (!('activatedBy' in data) || (data.activatedBy is string && isCallerEmailMatch(data.activatedBy) && data.activatedBy.size() <= 254)) &&
+        (!('deactivatedBy' in data) || (data.deactivatedBy is string && isCallerEmailMatch(data.deactivatedBy) && data.deactivatedBy.size() <= 254)) &&
+        (!('joinDate' in data) || isServerTimestamp(data.joinDate)) &&
+        (!('invitedAt' in data) || isServerTimestamp(data.invitedAt)) &&
+        (!('rejectedAt' in data) || isServerTimestamp(data.rejectedAt)) &&
+        (!('activatedAt' in data) || isServerTimestamp(data.activatedAt)) &&
+        (!('deactivatedAt' in data) || isServerTimestamp(data.deactivatedAt)) &&
+        (!('updatedAt' in data) || isServerTimestamp(data.updatedAt));
+    }
+
+    function isValidEmployeeAdminUpdate(companyId, data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevRoleRaw = prev.get('role', '');
+      let prevIsAdmin = isAdminRoleValue(prevRoleRaw);
+      return affected.hasOnly([
+          'email', 'userEmail', 'namaKaryawan', 'jabatan', 'position',
+          'role', 'status', 'shiftQuota', 'overtimeBalance', 'leaveBalance', 'gaji',
+          'attachmentName', 'attachmentUrl',
+          'joinDate', 'invitedAt', 'invitedBy', 'rejectedAt',
+          'activatedAt', 'activatedBy', 'deactivatedAt', 'deactivatedBy', 'reason',
+          'updatedAt'
+        ]) &&
+        (!affected.hasAny(['email']) || ('email' in data && isValidNullableString(data.email, 254))) &&
+        (!affected.hasAny(['userEmail']) || ('userEmail' in data && isValidNullableString(data.userEmail, 254))) &&
+        (!affected.hasAny(['namaKaryawan']) || ('namaKaryawan' in data && isValidNullableString(data.namaKaryawan, 150))) &&
+        (!affected.hasAny(['jabatan']) || ('jabatan' in data && isValidNullableString(data.jabatan, 150))) &&
+        (!affected.hasAny(['position']) || ('position' in data && isValidNullableString(data.position, 150))) &&
+        (!affected.hasAny(['role']) || (
+          'role' in data &&
+          data.role is string &&
+          data.role in ['admin', 'staff', 'rejected'] &&
+          ((data.role != 'admin' && !prevIsAdmin) || isCompanyOwner(companyId))
+        )) &&
+        (!affected.hasAny(['status']) || (
+          'status' in data &&
+          data.status is string &&
+          data.status in ['active', 'fired', 'rejected', 'invited', 'pending', 'inactive'] &&
+          (!prevIsAdmin || data.status == 'active' || isCompanyOwner(companyId))
+        )) &&
+        (!affected.hasAny(['shiftQuota']) || ('shiftQuota' in data && data.shiftQuota is int && data.shiftQuota >= 0 && data.shiftQuota <= 100000)) &&
+        (!affected.hasAny(['overtimeBalance']) || ('overtimeBalance' in data && data.overtimeBalance is number && data.overtimeBalance >= 0 && data.overtimeBalance <= 100000)) &&
+        (!affected.hasAny(['leaveBalance']) || ('leaveBalance' in data && data.leaveBalance is int && data.leaveBalance >= 0 && data.leaveBalance <= 100000)) &&
+        (!affected.hasAny(['gaji']) || ('gaji' in data && data.gaji is int && data.gaji >= 0 && data.gaji <= 999999999999)) &&
+        (!affected.hasAny(['attachmentName']) || ('attachmentName' in data && isValidNullableString(data.attachmentName, 256))) &&
+        (!affected.hasAny(['attachmentUrl']) || ('attachmentUrl' in data && isValidNullableString(data.attachmentUrl, 2048))) &&
+        (!affected.hasAny(['reason']) || ('reason' in data && isValidNullableString(data.reason, 500))) &&
+        (!affected.hasAny(['invitedBy']) || ('invitedBy' in data && data.invitedBy is string && isCallerEmailMatch(data.invitedBy) && data.invitedBy.size() <= 254)) &&
+        (!affected.hasAny(['activatedBy']) || ('activatedBy' in data && data.activatedBy is string && isCallerEmailMatch(data.activatedBy) && data.activatedBy.size() <= 254)) &&
+        (!affected.hasAny(['deactivatedBy']) || ('deactivatedBy' in data && data.deactivatedBy is string && isCallerEmailMatch(data.deactivatedBy) && data.deactivatedBy.size() <= 254)) &&
+        (!affected.hasAny(['joinDate']) || ('joinDate' in data && isServerTimestamp(data.joinDate))) &&
+        (!affected.hasAny(['invitedAt']) || ('invitedAt' in data && isServerTimestamp(data.invitedAt))) &&
+        (!affected.hasAny(['rejectedAt']) || ('rejectedAt' in data && isServerTimestamp(data.rejectedAt))) &&
+        (!affected.hasAny(['activatedAt']) || ('activatedAt' in data && isServerTimestamp(data.activatedAt))) &&
+        (!affected.hasAny(['deactivatedAt']) || ('deactivatedAt' in data && isServerTimestamp(data.deactivatedAt))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isExpiredEmployeeInvite(prev) {
+      let st = prev.get('status', '');
+      let ts = ('invitedAt' in prev && prev.invitedAt is timestamp)
+        ? prev.invitedAt
+        : (('createdAt' in prev && prev.createdAt is timestamp)
+            ? prev.createdAt
+            : (('updatedAt' in prev && prev.updatedAt is timestamp) ? prev.updatedAt : null));
+      return st is string &&
+        st in ['invited', 'pending_invite'] &&
+        ts != null &&
+        request.time >= ts + duration.value(24, 'h');
+    }
+
+    function isAttendanceOwner(data) {
+      return isCallerEmailMatch(data.get('employeeEmail', '')) ||
+        isCallerEmailMatch(data.get('email', '')) ||
+        isCallerEmailMatch(data.get('alamatEmail', '')) ||
+        isCallerEmailMatch(data.get('idKaryawan', '')) ||
+        data.get('idKaryawan', '') == request.auth.uid ||
+        data.get('uid', '') == request.auth.uid ||
+        data.get('UID', '') == request.auth.uid;
+    }
+
+    function isValidAttendanceAutoCheckoutUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return prev.get('status', '') != 'checked-out' &&
+        affected.hasOnly([
+          'status', 'waktuCheckOut', 'updatedAt', 'durasi',
+          'fotoCheckOut', 'fotoPulang',
+          'latitudeCheckOut', 'longtitudeCheckOut', 'latitudePulang', 'longtitudePulang',
+          'alamatLocCheckOut', 'alamatPulang'
+        ]) &&
+        affected.hasAll(['status', 'waktuCheckOut', 'updatedAt']) &&
+        data.status == 'checked-out' &&
+        isServerTimestamp(data.waktuCheckOut) &&
+        isServerTimestamp(data.updatedAt) &&
+        (!affected.hasAny(['durasi']) || ('durasi' in data && data.durasi is string && data.durasi.size() <= 20)) &&
+        (!affected.hasAny(['fotoCheckOut']) || ('fotoCheckOut' in data && isValidNullableString(data.fotoCheckOut, 2048))) &&
+        (!affected.hasAny(['fotoPulang']) || ('fotoPulang' in data && isValidNullableString(data.fotoPulang, 2048))) &&
+        (!affected.hasAny(['latitudeCheckOut']) || ('latitudeCheckOut' in data && data.latitudeCheckOut is string && data.latitudeCheckOut.size() <= 50)) &&
+        (!affected.hasAny(['longtitudeCheckOut']) || ('longtitudeCheckOut' in data && data.longtitudeCheckOut is string && data.longtitudeCheckOut.size() <= 50)) &&
+        (!affected.hasAny(['latitudePulang']) || ('latitudePulang' in data && data.latitudePulang is string && data.latitudePulang.size() <= 50)) &&
+        (!affected.hasAny(['longtitudePulang']) || ('longtitudePulang' in data && data.longtitudePulang is string && data.longtitudePulang.size() <= 50)) &&
+        (!affected.hasAny(['alamatLocCheckOut']) || ('alamatLocCheckOut' in data && data.alamatLocCheckOut is string && data.alamatLocCheckOut.size() <= 1000)) &&
+        (!affected.hasAny(['alamatPulang']) || ('alamatPulang' in data && data.alamatPulang is string && data.alamatPulang.size() <= 1000));
+    }
+
     function isLeaveOwner(data) {
-      return data.email == getUserEmail() ||
-        data.userId == getUserEmail() ||
-        data.userId == request.auth.uid;
+      let emailVal = data.get('email', '');
+      let uidVal = data.get('userId', '');
+      let legacyUidVal = data.get('user_id', '');
+      return (emailVal is string && emailVal.trim().size() > 0 && isCallerEmailMatch(emailVal.trim())) ||
+        (uidVal is string && uidVal.trim().size() > 0 && (uidVal.trim() == request.auth.uid || isCallerEmailMatch(uidVal.trim()))) ||
+        (legacyUidVal is string && legacyUidVal.trim().size() > 0 && (legacyUidVal.trim() == request.auth.uid || isCallerEmailMatch(legacyUidVal.trim())));
     }
 
     function isLeaveLockedStatus(status) {
-      return status in ['approved', 'diterima', 'dikonfirmasi'];
+      return status is string && status.lower() in ['approved', 'diterima', 'dikonfirmasi'];
     }
 
     function isValidLeaveCreate(data) {
@@ -142,7 +920,7 @@ service cloud.firestore {
           'email', 'userId', 'tipeIzin', 'startDate', 'endDate',
           'durasiHari', 'keterangan', 'status', 'createdAt'
         ]) &&
-        data.email is string && data.email == getUserEmail() && data.email.size() <= 254 &&
+        data.email is string && isCallerEmailMatch(data.email) && data.email.size() <= 254 &&
         data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 150 &&
         (!('idKaryawan' in data) || isValidNullableString(data.idKaryawan, 150)) &&
         (!('namaKaryawan' in data) || isValidNullableString(data.namaKaryawan, 150)) &&
@@ -196,64 +974,641 @@ service cloud.firestore {
           data.status in ['approved', 'rejected', 'diterima', 'ditolak', 'dikonfirmasi', 'created', 'pending']
         )) &&
         (!affected.hasAny(['approvedByName']) || ('approvedByName' in data && data.approvedByName is string && data.approvedByName.size() <= 150)) &&
-        (!affected.hasAny(['approvedByEmail']) || ('approvedByEmail' in data && data.approvedByEmail is string && data.approvedByEmail == getUserEmail() && data.approvedByEmail.size() <= 254)) &&
+        (!affected.hasAny(['approvedByEmail']) || ('approvedByEmail' in data && data.approvedByEmail is string && isCallerEmailMatch(data.approvedByEmail) && data.approvedByEmail.size() <= 254)) &&
         (!affected.hasAny(['approvedById']) || ('approvedById' in data && data.approvedById is string && data.approvedById.size() <= 150)) &&
         (!affected.hasAny(['approvedAt']) || ('approvedAt' in data && isValidDateOrTimestamp(data.approvedAt))) &&
         (!affected.hasAny(['rejectedByName']) || ('rejectedByName' in data && data.rejectedByName is string && data.rejectedByName.size() <= 150)) &&
-        (!affected.hasAny(['rejectedByEmail']) || ('rejectedByEmail' in data && data.rejectedByEmail is string && data.rejectedByEmail == getUserEmail() && data.rejectedByEmail.size() <= 254)) &&
+        (!affected.hasAny(['rejectedByEmail']) || ('rejectedByEmail' in data && data.rejectedByEmail is string && isCallerEmailMatch(data.rejectedByEmail) && data.rejectedByEmail.size() <= 254)) &&
         (!affected.hasAny(['rejectedById']) || ('rejectedById' in data && data.rejectedById is string && data.rejectedById.size() <= 150)) &&
         (!affected.hasAny(['rejectedAt']) || ('rejectedAt' in data && isValidDateOrTimestamp(data.rejectedAt))) &&
         (!affected.hasAny(['durasiHari']) || ('durasiHari' in data && data.durasiHari is int && data.durasiHari >= 1 && data.durasiHari <= 365)) &&
         (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
     }
 
-    function isValidEmployeeQuotaCreate(data) {
-      return data.keys().size() > 0 &&
-        data.keys().hasOnly(['leaveBalance', 'shiftQuota', 'gaji', 'updatedAt']) &&
-        (!('leaveBalance' in data) || (data.leaveBalance is int && data.leaveBalance >= 0 && data.leaveBalance <= 100000)) &&
-        (!('shiftQuota' in data) || (data.shiftQuota is int && data.shiftQuota >= 0 && data.shiftQuota <= 100000)) &&
-        (!('gaji' in data) || (data.gaji is int && data.gaji >= 0 && data.gaji <= 999999999999)) &&
-        (!('updatedAt' in data) || isServerTimestamp(data.updatedAt));
+    function isOvertimeRequestOwner(data) {
+      let emailVal = data.get('email', '');
+      let uidVal = data.get('userId', '');
+      let legacyUidVal = data.get('user_id', '');
+      return uidVal == request.auth.uid ||
+        (emailVal is string && emailVal.trim().size() > 0 && isCallerEmailMatch(emailVal.trim())) ||
+        (uidVal is string && uidVal.trim().size() > 0 && (uidVal.trim() == request.auth.uid || isCallerEmailMatch(uidVal.trim()))) ||
+        (legacyUidVal is string && legacyUidVal.trim().size() > 0 && (legacyUidVal.trim() == request.auth.uid || isCallerEmailMatch(legacyUidVal.trim())));
     }
 
-    function isValidEmployeeQuotaUpdate(data, prev) {
+    function isOvertimeLockedStatus(status) {
+      return status is string && status.trim().lower() in ['approved', 'diterima', 'dikonfirmasi'];
+    }
+
+    function isValidOvertimeRequestCreate(data) {
+      return data.keys().hasOnly([
+          'idKaryawan', 'namaKaryawan', 'email', 'userId',
+          'date', 'startTime', 'endTime', 'durationMinutes', 'durationHours',
+          'status', 'createdAt'
+        ]) &&
+        data.keys().hasAll([
+          'idKaryawan', 'namaKaryawan', 'email', 'userId',
+          'date', 'startTime', 'endTime', 'durationMinutes', 'durationHours',
+          'status', 'createdAt'
+        ]) &&
+        data.idKaryawan is string && data.idKaryawan.size() <= 150 &&
+        data.namaKaryawan is string && data.namaKaryawan.size() <= 150 &&
+        data.email is string && isCallerEmailMatch(data.email) && data.email.size() <= 254 &&
+        data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 150 &&
+        data.date is string && data.date.size() > 0 && data.date.size() <= 64 &&
+        data.date.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9]{2}:[0-9]{2}:[0-9]{2}.*)?$') &&
+        data.startTime is string && data.startTime.size() > 0 && data.startTime.size() <= 20 &&
+        data.endTime is string && data.endTime.size() > 0 && data.endTime.size() <= 20 &&
+        data.durationMinutes is int && data.durationMinutes > 0 && data.durationMinutes <= 1440 &&
+        data.durationHours is number && data.durationHours > 0 && data.durationHours <= 24 &&
+        data.status is string && data.status == 'created' &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    function isValidOvertimeAdminUpdate(data, prev) {
       let affected = data.diff(prev).affectedKeys();
-      return affected.hasOnly(['leaveBalance', 'shiftQuota', 'gaji', 'updatedAt']) &&
-        (!affected.hasAny(['leaveBalance']) || ('leaveBalance' in data && data.leaveBalance is int && data.leaveBalance >= 0 && data.leaveBalance <= 100000)) &&
-        (!affected.hasAny(['shiftQuota']) || ('shiftQuota' in data && data.shiftQuota is int && data.shiftQuota >= 0 && data.shiftQuota <= 100000)) &&
-        (!affected.hasAny(['gaji']) || ('gaji' in data && data.gaji is int && data.gaji >= 0 && data.gaji <= 999999999999)) &&
+      let prevStatus = prev.get('status', '');
+      return !isOvertimeLockedStatus(prevStatus) &&
+        prevStatus is string &&
+        prevStatus.trim().lower() in ['created', 'pending'] &&
+        affected.hasOnly([
+          'status',
+          'approvedByName', 'approvedByEmail', 'approvedById', 'approvedAt',
+          'rejectedByName', 'rejectedByEmail', 'rejectedById', 'rejectedAt',
+          'durationMinutes', 'durationHours', 'updatedAt'
+        ]) &&
+        affected.hasAny(['status']) &&
+        'status' in data &&
+        data.status in ['approved', 'rejected'] &&
+        (data.status != 'approved' || !affected.hasAny(['rejectedByName', 'rejectedByEmail', 'rejectedById', 'rejectedAt'])) &&
+        (data.status != 'rejected' || !affected.hasAny(['approvedByName', 'approvedByEmail', 'approvedById', 'approvedAt'])) &&
+        (!affected.hasAny(['approvedByName']) || ('approvedByName' in data && data.approvedByName is string && data.approvedByName.size() <= 150)) &&
+        (!affected.hasAny(['approvedByEmail']) || ('approvedByEmail' in data && data.approvedByEmail is string && isCallerEmailMatch(data.approvedByEmail) && data.approvedByEmail.size() <= 254)) &&
+        (!affected.hasAny(['approvedById']) || ('approvedById' in data && data.approvedById is string && data.approvedById.size() <= 150)) &&
+        (!affected.hasAny(['approvedAt']) || ('approvedAt' in data && isValidDateOrTimestamp(data.approvedAt))) &&
+        (!affected.hasAny(['rejectedByName']) || ('rejectedByName' in data && data.rejectedByName is string && data.rejectedByName.size() <= 150)) &&
+        (!affected.hasAny(['rejectedByEmail']) || ('rejectedByEmail' in data && data.rejectedByEmail is string && isCallerEmailMatch(data.rejectedByEmail) && data.rejectedByEmail.size() <= 254)) &&
+        (!affected.hasAny(['rejectedById']) || ('rejectedById' in data && data.rejectedById is string && data.rejectedById.size() <= 150)) &&
+        (!affected.hasAny(['rejectedAt']) || ('rejectedAt' in data && isValidDateOrTimestamp(data.rejectedAt))) &&
+        (!affected.hasAny(['durationMinutes']) || ('durationMinutes' in data && data.durationMinutes is int && data.durationMinutes > 0 && data.durationMinutes <= 1440)) &&
+        (!affected.hasAny(['durationHours']) || ('durationHours' in data && data.durationHours is number && data.durationHours > 0 && data.durationHours <= 24)) &&
         (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isProjectPicData(projectData) {
+      return isCallerEmailInList(projectData.get('picEmails', []));
+    }
+
+    function isProjectPicOnly(companyId, projectId) {
+      return projectId is string &&
+        projectId.size() > 0 &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+        isProjectPicData(get(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)).data);
+    }
+
+    function isReimbursementOwner(data) {
+      let reqEmail = data.get('requestByEmail', '');
+      let uidVal = data.get('userId', '');
+      return (reqEmail is string && reqEmail.trim().size() > 0 && isCallerEmailMatch(reqEmail.trim())) ||
+        (uidVal is string && uidVal.trim().size() > 0 && (uidVal.trim() == request.auth.uid || isCallerEmailMatch(uidVal.trim())));
+    }
+
+    function isReimbursementPaidStatus(status) {
+      return status is string && status.lower() in ['lunas', 'paid', 'dibayar'];
+    }
+
+    function isReimbursementPayer(companyId, data) {
+      return isCompanyAdmin(companyId) && !isReimbursementOwner(data);
+    }
+
+    function isValidReimbursementFile(fileMap) {
+      return fileMap is map &&
+        fileMap.keys().size() > 0 &&
+        fileMap.keys().hasOnly(['fileId', 'fileName', 'fileUrl', 'mimeType', 'size']) &&
+        (!('fileId' in fileMap) || (fileMap.fileId is string && fileMap.fileId.size() <= 256)) &&
+        (!('fileName' in fileMap) || (fileMap.fileName is string && fileMap.fileName.size() <= 256)) &&
+        (!('fileUrl' in fileMap) || (fileMap.fileUrl is string && fileMap.fileUrl.size() <= 2048)) &&
+        (!('mimeType' in fileMap) || (fileMap.mimeType is string && fileMap.mimeType.size() <= 100)) &&
+        (!('size' in fileMap) || (fileMap.size is string && fileMap.size.size() <= 50));
+    }
+
+    function isValidReimbursementCreate(data) {
+      return data.keys().hasOnly([
+          'title', 'category', 'amount', 'date', 'startDate', 'endDate',
+          'address', 'description', 'userId', 'requestByEmail', 'requestByName',
+          'requestByRole', 'targetCompany', 'taggedUsers', 'taggedEmails',
+          'participants', 'attachments', 'evidence', 'status', 'createdAt'
+        ]) &&
+        data.keys().hasAll([
+          'title', 'category', 'amount', 'date', 'startDate', 'endDate',
+          'address', 'description', 'userId', 'requestByEmail', 'requestByName',
+          'requestByRole', 'targetCompany', 'taggedUsers', 'taggedEmails',
+          'participants', 'attachments', 'status', 'createdAt'
+        ]) &&
+        data.requestByEmail is string && isCallerEmailMatch(data.requestByEmail) && data.requestByEmail.size() <= 254 &&
+        data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 150 &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
+        data.category is string && data.category.size() > 0 && data.category.size() <= 100 &&
+        data.amount is int && data.amount > 0 && data.amount <= 999999999999 &&
+        data.date is string && data.date.size() > 0 && data.date.size() <= 64 &&
+        data.startDate is string && data.startDate.size() > 0 && data.startDate.size() <= 64 &&
+        data.endDate is string && data.endDate.size() > 0 && data.endDate.size() <= 64 &&
+        data.address is string && data.address.size() <= 2000 &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.requestByName is string && data.requestByName.size() <= 150 &&
+        data.requestByRole is string && data.requestByRole.size() <= 50 &&
+        data.targetCompany is bool &&
+        data.taggedUsers is list && data.taggedUsers.size() <= 200 &&
+        data.taggedEmails is list && data.taggedEmails.size() <= 200 &&
+        (data.targetCompany == true || data.taggedEmails.size() > 0) &&
+        data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 205 &&
+        isCallerEmailInList(data.participants) &&
+        (!data.targetCompany || '__company_admin__' in data.participants) &&
+        data.attachments is list && data.attachments.size() <= 20 &&
+        (!('evidence' in data) || isValidReimbursementFile(data.evidence)) &&
+        data.status is string && data.status == 'Tunggakan' &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    function isTaskPayoutSourceMatch(taskData, projectId, targetEmail) {
+      let assigned = taskData.get('assignedTo', []);
+      return taskData.get('projectId', '') == projectId &&
+        assigned is list &&
+        (targetEmail in assigned || targetEmail.lower() in assigned);
+    }
+
+    function isValidTaskPayoutReimbursementCreate(companyId, reimburseId, data) {
+      return reimburseId is string &&
+        reimburseId.matches('^task_payout_.*') &&
+        data.keys().hasOnly([
+          'title', 'category', 'amount', 'date', 'startDate', 'endDate',
+          'address', 'description', 'userId', 'requestByEmail', 'requestByName',
+          'requestByRole', 'targetCompany', 'taggedUsers', 'taggedEmails',
+          'participants', 'attachments', 'status', 'createdAt',
+          'sourceTaskId', 'sourceProjectId'
+        ]) &&
+        data.keys().hasAll([
+          'title', 'category', 'amount', 'date', 'startDate', 'endDate',
+          'address', 'description', 'userId', 'requestByEmail', 'requestByName',
+          'requestByRole', 'targetCompany', 'taggedUsers', 'taggedEmails',
+          'participants', 'attachments', 'status', 'createdAt',
+          'sourceTaskId', 'sourceProjectId'
+        ]) &&
+        data.sourceProjectId is string && data.sourceProjectId.size() > 0 && data.sourceProjectId.size() <= 150 &&
+        data.sourceTaskId is string && data.sourceTaskId.size() > 0 && data.sourceTaskId.size() <= 150 &&
+        data.requestByEmail is string && data.requestByEmail.size() > 0 && data.requestByEmail.size() <= 254 &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 254 &&
+        isProjectPicOnly(companyId, data.sourceProjectId) &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/tasks/$(data.sourceTaskId)) &&
+        isTaskPayoutSourceMatch(
+          get(/databases/$(database)/documents/companies/$(companyId)/tasks/$(data.sourceTaskId)).data,
+          data.sourceProjectId,
+          data.requestByEmail
+        ) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 150 &&
+        data.category is string && data.category in ['Komisi', 'Gaji'] &&
+        data.amount is int && data.amount > 0 && data.amount <= 999999999999 &&
+        data.date is string && data.date.size() > 0 && data.date.size() <= 64 &&
+        data.startDate is string && data.startDate.size() > 0 && data.startDate.size() <= 64 &&
+        data.endDate is string && data.endDate.size() > 0 && data.endDate.size() <= 64 &&
+        data.address is string && data.address.size() <= 2000 &&
+        data.description is string && data.description.size() <= 2000 &&
+        data.requestByName is string && data.requestByName.size() <= 150 &&
+        data.requestByRole is string && data.requestByRole.size() <= 50 &&
+        data.targetCompany is bool && data.targetCompany == false &&
+        data.taggedUsers is list && data.taggedUsers.size() <= 200 &&
+        data.taggedEmails is list && data.taggedEmails.size() > 0 && data.taggedEmails.size() <= 200 &&
+        isCallerEmailInList(data.taggedEmails) &&
+        data.participants is list && data.participants.size() >= 1 && data.participants.size() <= 205 &&
+        (data.requestByEmail in data.participants || data.requestByEmail.lower() in data.participants) &&
+        isCallerEmailInList(data.participants) &&
+        data.attachments is list && data.attachments.size() == 0 &&
+        data.status is string && data.status == 'Tunggakan' &&
+        data.createdAt is string && data.createdAt.size() > 0 && data.createdAt.size() <= 64;
+    }
+
+    function isValidReimbursementPaymentUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return !isReimbursementPaidStatus(prev.get('status', '')) &&
+        affected.hasOnly([
+          'status', 'paidByName', 'paidByEmail', 'paidByRole', 'paidAt',
+          'processedBy', 'processedAt', 'paymentEvidence', 'updatedAt'
+        ]) &&
+        affected.hasAll([
+          'status', 'paidByName', 'paidByEmail', 'paidByRole', 'paidAt',
+          'paymentEvidence', 'updatedAt'
+        ]) &&
+        'status' in data && data.status is string && data.status == 'Lunas' &&
+        'paidByName' in data && data.paidByName is string && data.paidByName.size() > 0 && data.paidByName.size() <= 150 &&
+        'paidByEmail' in data && data.paidByEmail is string && isCallerEmailMatch(data.paidByEmail) && data.paidByEmail.size() <= 254 &&
+        'paidByRole' in data && data.paidByRole is string && data.paidByRole.size() <= 50 &&
+        'paidAt' in data && isValidDateOrTimestamp(data.paidAt) &&
+        (!affected.hasAny(['processedBy']) || ('processedBy' in data && data.processedBy is string && data.processedBy.size() <= 150)) &&
+        (!affected.hasAny(['processedAt']) || ('processedAt' in data && isValidDateOrTimestamp(data.processedAt))) &&
+        'paymentEvidence' in data && isValidReimbursementFile(data.paymentEvidence) &&
+        'updatedAt' in data && isServerTimestamp(data.updatedAt);
+    }
+
+    function isValidCompanyFileMetadataUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly(['updatedBy', 'updatedAt']) &&
+        affected.hasAll(['updatedBy', 'updatedAt']) &&
+        'updatedBy' in data && data.updatedBy is string && data.updatedBy.size() > 0 && data.updatedBy.size() <= 150 &&
+        'updatedAt' in data && isServerTimestamp(data.updatedAt);
     }
 
     function isValidCompanyLog(data) {
       return data.keys().hasOnly(['actorName', 'actorEmail', 'action', 'target', 'description', 'createdAt']) &&
         data.keys().hasAll(['actorName', 'actorEmail', 'action', 'target', 'description', 'createdAt']) &&
         data.actorName is string && data.actorName.size() <= 150 &&
-        data.actorEmail is string && data.actorEmail == getUserEmail() && data.actorEmail.size() <= 254 &&
+        data.actorEmail is string && isCallerEmailMatch(data.actorEmail) && data.actorEmail.size() <= 254 &&
         data.action is string && data.action.size() > 0 && data.action.size() <= 100 &&
         data.target is string && data.target.size() <= 200 &&
         data.description is string && data.description.size() <= 1000 &&
         isValidDateOrTimestamp(data.createdAt);
     }
 
-    match /users/{email} {
-      allow read: if isAuthenticated() && (getUserEmail() == email || request.auth.uid == email);
-      allow write: if false;
+    function isValidProjectTaskStats(stats) {
+      return stats is map &&
+        stats.keys().hasOnly(['total', 'active', 'completed', 'cancelled']) &&
+        (!('total' in stats) || (stats.total is int && stats.total >= 0 && stats.total <= 1000000)) &&
+        (!('active' in stats) || (stats.active is int && stats.active >= 0 && stats.active <= 1000000)) &&
+        (!('completed' in stats) || (stats.completed is int && stats.completed >= 0 && stats.completed <= 1000000)) &&
+        (!('cancelled' in stats) || (stats.cancelled is int && stats.cancelled >= 0 && stats.cancelled <= 1000000));
+    }
+
+    function isValidProjectCreate(companyId, projectId, data) {
+      return data.keys().hasOnly([
+          'id', 'companyId', 'name', 'description', 'status',
+          'startDate', 'endDate', 'picEmails', 'pics',
+          'maxPoint', 'allocatedPoint', 'awardedPoint',
+          'maxBudget', 'allocatedBudget', 'taskStats',
+          'createdBy', 'createdByName', 'createdByRole',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['name', 'picEmails', 'maxPoint', 'maxBudget', 'status']) &&
+        (!('id' in data) || (data.id is string && data.id == projectId && data.id.size() <= 150)) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId == companyId)) &&
+        data.name is string && data.name.size() > 0 && data.name.size() <= 200 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 5000)) &&
+        data.status is string && data.status == 'ongoing' &&
+        (!('startDate' in data) || data.startDate == null || isValidDateOrTimestamp(data.startDate)) &&
+        (!('endDate' in data) || data.endDate == null || isValidDateOrTimestamp(data.endDate)) &&
+        data.picEmails is list && data.picEmails.size() > 0 && data.picEmails.size() <= 100 &&
+        (!('pics' in data) || (data.pics is list && data.pics.size() <= 100)) &&
+        data.maxPoint is number && data.maxPoint >= 0 && data.maxPoint <= 1000000000 &&
+        (!('allocatedPoint' in data) || (data.allocatedPoint is number && data.allocatedPoint == 0)) &&
+        (!('awardedPoint' in data) || (data.awardedPoint is number && data.awardedPoint == 0)) &&
+        data.maxBudget is number && data.maxBudget >= 0 && data.maxBudget <= 999999999999 &&
+        (!('allocatedBudget' in data) || (data.allocatedBudget is number && data.allocatedBudget == 0)) &&
+        (!('taskStats' in data) || isValidProjectTaskStats(data.taskStats)) &&
+        (!('createdBy' in data) || (data.createdBy is string && isCallerEmailMatch(data.createdBy) && data.createdBy.size() <= 254)) &&
+        (!('createdByName' in data) || (data.createdByName is string && data.createdByName.size() <= 150)) &&
+        (!('createdByRole' in data) || (data.createdByRole is string && data.createdByRole.size() <= 50)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidProjectAdminUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'name', 'description', 'status', 'startDate', 'endDate',
+          'picEmails', 'pics',
+          'maxPoint', 'allocatedPoint', 'awardedPoint',
+          'maxBudget', 'allocatedBudget', 'taskStats',
+          'cancellationReason', 'completedAt', 'archivedAt', 'cancelledAt',
+          'updatedAt'
+        ]) &&
+        (!affected.hasAny(['name']) || ('name' in data && data.name is string && data.name.size() > 0 && data.name.size() <= 200)) &&
+        (!affected.hasAny(['description']) || ('description' in data && data.description is string && data.description.size() <= 5000)) &&
+        (!affected.hasAny(['status']) || ('status' in data && data.status is string && data.status in ['ongoing', 'completed', 'archived', 'cancelled'])) &&
+        (!affected.hasAny(['startDate']) || ('startDate' in data && (data.startDate == null || isValidDateOrTimestamp(data.startDate)))) &&
+        (!affected.hasAny(['endDate']) || ('endDate' in data && (data.endDate == null || isValidDateOrTimestamp(data.endDate)))) &&
+        (!affected.hasAny(['picEmails']) || ('picEmails' in data && data.picEmails is list && data.picEmails.size() > 0 && data.picEmails.size() <= 100)) &&
+        (!affected.hasAny(['pics']) || ('pics' in data && data.pics is list && data.pics.size() <= 100)) &&
+        (!affected.hasAny(['maxPoint']) || ('maxPoint' in data && data.maxPoint is number && data.maxPoint >= 0 && data.maxPoint <= 1000000000)) &&
+        (!affected.hasAny(['allocatedPoint']) || ('allocatedPoint' in data && data.allocatedPoint is number && data.allocatedPoint >= 0 && data.allocatedPoint <= 1000000000)) &&
+        (!affected.hasAny(['awardedPoint']) || ('awardedPoint' in data && data.awardedPoint is number && data.awardedPoint >= 0 && data.awardedPoint <= 1000000000)) &&
+        (!affected.hasAny(['maxBudget']) || ('maxBudget' in data && data.maxBudget is number && data.maxBudget >= 0 && data.maxBudget <= 999999999999)) &&
+        (!affected.hasAny(['allocatedBudget']) || ('allocatedBudget' in data && data.allocatedBudget is number && data.allocatedBudget >= 0 && data.allocatedBudget <= 999999999999)) &&
+        (!affected.hasAny(['taskStats']) || ('taskStats' in data && isValidProjectTaskStats(data.taskStats))) &&
+        (!affected.hasAny(['cancellationReason']) || ('cancellationReason' in data && isValidNullableString(data.cancellationReason, 2000))) &&
+        (!affected.hasAny(['completedAt']) || ('completedAt' in data && (data.completedAt == null || isValidDateOrTimestamp(data.completedAt)))) &&
+        (!affected.hasAny(['archivedAt']) || ('archivedAt' in data && (data.archivedAt == null || isValidDateOrTimestamp(data.archivedAt)))) &&
+        (!affected.hasAny(['cancelledAt']) || ('cancelledAt' in data && (data.cancelledAt == null || isValidDateOrTimestamp(data.cancelledAt)))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isValidDateOrTimestamp(data.updatedAt)));
+    }
+
+    function isValidProjectPicStatsUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'allocatedPoint', 'awardedPoint', 'allocatedBudget', 'taskStats', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['allocatedPoint']) || ('allocatedPoint' in data && data.allocatedPoint is number && data.allocatedPoint >= 0 && data.allocatedPoint <= 1000000000)) &&
+        (!affected.hasAny(['awardedPoint']) || ('awardedPoint' in data && data.awardedPoint is number && data.awardedPoint >= 0 && data.awardedPoint <= 1000000000)) &&
+        (!affected.hasAny(['allocatedBudget']) || ('allocatedBudget' in data && data.allocatedBudget is number && data.allocatedBudget >= 0 && data.allocatedBudget <= 999999999999)) &&
+        (!affected.hasAny(['taskStats']) || ('taskStats' in data && isValidProjectTaskStats(data.taskStats))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isValidDateOrTimestamp(data.updatedAt)));
+    }
+
+    function isValidTaskV3Create(companyId, taskId, data) {
+      return data.keys().hasOnly([
+          'id', 'schemaVersion', 'companyId', 'projectId', 'projectName', 'picEmail',
+          'title', 'description', 'priority', 'status',
+          'pointPerAssignee', 'totalAllocatedPoint', 'budget',
+          'link', 'attachments',
+          'assignedTo', 'assignedToName', 'assignedToPhoto', 'assignments',
+          'startDate', 'initialDeadline', 'currentDeadline', 'deadline',
+          'deadlineExtensionCount', 'revisionCount',
+          'createdBy', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasAll(['title', 'projectId', 'assignedTo']) &&
+        (!('id' in data) || (data.id is string && data.id == taskId && data.id.size() <= 150)) &&
+        (!('schemaVersion' in data) || (data.schemaVersion is int && data.schemaVersion == 3)) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId == companyId)) &&
+        data.projectId is string && data.projectId.size() > 0 && data.projectId.size() <= 150 &&
+        (!('projectName' in data) || (data.projectName is string && data.projectName.size() <= 200)) &&
+        (!('picEmail' in data) || (data.picEmail is string && isCallerEmailMatch(data.picEmail) && data.picEmail.size() <= 254)) &&
+        data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 5000)) &&
+        (!('priority' in data) || (data.priority is string && data.priority in ['low', 'medium', 'high', 'urgent'])) &&
+        (!('status' in data) || (data.status is string && data.status == 'in_progress')) &&
+        (!('pointPerAssignee' in data) || (data.pointPerAssignee is number && data.pointPerAssignee >= 0 && data.pointPerAssignee <= 1000000000)) &&
+        (!('totalAllocatedPoint' in data) || (data.totalAllocatedPoint is number && data.totalAllocatedPoint >= 0 && data.totalAllocatedPoint <= 1000000000)) &&
+        (!('budget' in data) || (data.budget is number && data.budget >= 0 && data.budget <= 999999999999)) &&
+        (!('link' in data) || (data.link is string && data.link.size() <= 2048)) &&
+        (!('attachments' in data) || (data.attachments is list && data.attachments.size() <= 50)) &&
+        data.assignedTo is list && data.assignedTo.size() <= 100 &&
+        (!('assignedToName' in data) || (data.assignedToName is list && data.assignedToName.size() <= 100)) &&
+        (!('assignedToPhoto' in data) || (data.assignedToPhoto is list && data.assignedToPhoto.size() <= 100)) &&
+        (!('assignments' in data) || (data.assignments is map && data.assignments.keys().size() <= 100)) &&
+        (!('startDate' in data) || data.startDate == null || isValidDateOrTimestamp(data.startDate)) &&
+        (!('initialDeadline' in data) || isValidDateOrTimestamp(data.initialDeadline)) &&
+        (!('currentDeadline' in data) || isValidDateOrTimestamp(data.currentDeadline)) &&
+        (!('deadline' in data) || isValidDateOrTimestamp(data.deadline)) &&
+        (!('deadlineExtensionCount' in data) || (data.deadlineExtensionCount is int && data.deadlineExtensionCount == 0)) &&
+        (!('revisionCount' in data) || (data.revisionCount is int && data.revisionCount == 0)) &&
+        (!('createdBy' in data) || (data.createdBy is string && isCallerEmailMatch(data.createdBy) && data.createdBy.size() <= 254)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt)) &&
+        (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt));
+    }
+
+    function isValidTaskPicUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'title', 'description', 'priority', 'status',
+          'pointPerAssignee', 'totalAllocatedPoint', 'totalFinalPoint', 'budget',
+          'link', 'attachments',
+          'assignedTo', 'assignedToName', 'assignedToPhoto', 'assignments',
+          'startDate', 'currentDeadline', 'deadline', 'deadlineExtensionCount',
+          'firstSubmittedAt', 'lastSubmittedAt', 'lastSubmittedBy', 'lastSubmissionId', 'isLateSubmission',
+          'revisionCount', 'lastRevisionNotes', 'lastRevisionAt', 'lastRevisionBy',
+          'approvedAt', 'approvedBy', 'approvedByName', 'approvedByRole', 'approvalNotes',
+          'cancelledAt', 'cancelledBy', 'cancellationReason',
+          'updatedAt'
+        ]) &&
+        (!affected.hasAny(['title']) || ('title' in data && data.title is string && data.title.size() > 0 && data.title.size() <= 200)) &&
+        (!affected.hasAny(['description']) || ('description' in data && data.description is string && data.description.size() <= 5000)) &&
+        (!affected.hasAny(['priority']) || ('priority' in data && data.priority is string && data.priority in ['low', 'medium', 'high', 'urgent'])) &&
+        (!affected.hasAny(['status']) || ('status' in data && data.status is string && data.status in ['in_progress', 'submitted', 'revision_requested', 'approved', 'cancelled'])) &&
+        (!affected.hasAny(['pointPerAssignee']) || ('pointPerAssignee' in data && data.pointPerAssignee is number && data.pointPerAssignee >= 0 && data.pointPerAssignee <= 1000000000)) &&
+        (!affected.hasAny(['totalAllocatedPoint']) || ('totalAllocatedPoint' in data && data.totalAllocatedPoint is number && data.totalAllocatedPoint >= 0 && data.totalAllocatedPoint <= 1000000000)) &&
+        (!affected.hasAny(['totalFinalPoint']) || ('totalFinalPoint' in data && (data.totalFinalPoint == null || (data.totalFinalPoint is number && data.totalFinalPoint >= 0 && data.totalFinalPoint <= 1000000000)))) &&
+        (!affected.hasAny(['budget']) || ('budget' in data && data.budget is number && data.budget >= 0 && data.budget <= 999999999999)) &&
+        (!affected.hasAny(['link']) || ('link' in data && data.link is string && data.link.size() <= 2048)) &&
+        (!affected.hasAny(['attachments']) || ('attachments' in data && data.attachments is list && data.attachments.size() <= 50)) &&
+        (!affected.hasAny(['assignedTo']) || ('assignedTo' in data && data.assignedTo is list && data.assignedTo.size() <= 100)) &&
+        (!affected.hasAny(['assignedToName']) || ('assignedToName' in data && data.assignedToName is list && data.assignedToName.size() <= 100)) &&
+        (!affected.hasAny(['assignedToPhoto']) || ('assignedToPhoto' in data && data.assignedToPhoto is list && data.assignedToPhoto.size() <= 100)) &&
+        (!affected.hasAny(['assignments']) || ('assignments' in data && data.assignments is map && data.assignments.keys().size() <= 100)) &&
+        (!affected.hasAny(['startDate']) || ('startDate' in data && (data.startDate == null || isValidDateOrTimestamp(data.startDate)))) &&
+        (!affected.hasAny(['currentDeadline']) || ('currentDeadline' in data && isValidDateOrTimestamp(data.currentDeadline))) &&
+        (!affected.hasAny(['deadline']) || ('deadline' in data && isValidDateOrTimestamp(data.deadline))) &&
+        (!affected.hasAny(['deadlineExtensionCount']) || ('deadlineExtensionCount' in data && data.deadlineExtensionCount is int && data.deadlineExtensionCount >= 0 && data.deadlineExtensionCount <= 1000)) &&
+        (!affected.hasAny(['firstSubmittedAt']) || ('firstSubmittedAt' in data && (data.firstSubmittedAt == null || isValidDateOrTimestamp(data.firstSubmittedAt)))) &&
+        (!affected.hasAny(['lastSubmittedAt']) || ('lastSubmittedAt' in data && (data.lastSubmittedAt == null || isValidDateOrTimestamp(data.lastSubmittedAt)))) &&
+        (!affected.hasAny(['lastSubmittedBy']) || ('lastSubmittedBy' in data && (data.lastSubmittedBy == null || (data.lastSubmittedBy is string && isCallerEmailMatch(data.lastSubmittedBy) && data.lastSubmittedBy.size() <= 254)))) &&
+        (!affected.hasAny(['lastSubmissionId']) || ('lastSubmissionId' in data && isValidNullableString(data.lastSubmissionId, 150))) &&
+        (!affected.hasAny(['isLateSubmission']) || ('isLateSubmission' in data && (data.isLateSubmission == null || data.isLateSubmission is bool))) &&
+        (!affected.hasAny(['revisionCount']) || ('revisionCount' in data && data.revisionCount is int && data.revisionCount >= 0 && data.revisionCount <= 1000)) &&
+        (!affected.hasAny(['lastRevisionNotes']) || ('lastRevisionNotes' in data && isValidNullableString(data.lastRevisionNotes, 2000))) &&
+        (!affected.hasAny(['lastRevisionAt']) || ('lastRevisionAt' in data && (data.lastRevisionAt == null || isValidDateOrTimestamp(data.lastRevisionAt)))) &&
+        (!affected.hasAny(['lastRevisionBy']) || ('lastRevisionBy' in data && (data.lastRevisionBy == null || (data.lastRevisionBy is string && isCallerEmailMatch(data.lastRevisionBy) && data.lastRevisionBy.size() <= 254)))) &&
+        (!affected.hasAny(['approvedAt']) || ('approvedAt' in data && (data.approvedAt == null || isValidDateOrTimestamp(data.approvedAt)))) &&
+        (!affected.hasAny(['approvedBy']) || ('approvedBy' in data && (data.approvedBy == null || (data.approvedBy is string && isCallerEmailMatch(data.approvedBy) && data.approvedBy.size() <= 254)))) &&
+        (!affected.hasAny(['approvedByName']) || ('approvedByName' in data && isValidNullableString(data.approvedByName, 150))) &&
+        (!affected.hasAny(['approvedByRole']) || ('approvedByRole' in data && isValidNullableString(data.approvedByRole, 50))) &&
+        (!affected.hasAny(['approvalNotes']) || ('approvalNotes' in data && isValidNullableString(data.approvalNotes, 2000))) &&
+        (!affected.hasAny(['cancelledAt']) || ('cancelledAt' in data && (data.cancelledAt == null || isValidDateOrTimestamp(data.cancelledAt)))) &&
+        (!affected.hasAny(['cancelledBy']) || ('cancelledBy' in data && (data.cancelledBy == null || (data.cancelledBy is string && isCallerEmailMatch(data.cancelledBy) && data.cancelledBy.size() <= 254)))) &&
+        (!affected.hasAny(['cancellationReason']) || ('cancellationReason' in data && isValidNullableString(data.cancellationReason, 2000))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isValidDateOrTimestamp(data.updatedAt)));
+    }
+
+    function isValidTaskAssigneeSubmitUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevStatus = prev.get('status', '');
+      return prevStatus != 'cancelled' &&
+        affected.hasOnly([
+          'status', 'lastSubmittedAt', 'lastSubmittedBy',
+          'lastSubmissionId', 'firstSubmittedAt', 'isLateSubmission', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['status']) || (
+          'status' in data &&
+          data.status is string &&
+          ((data.status == 'submitted' && prevStatus != 'approved') || data.status == prevStatus)
+        )) &&
+        (!affected.hasAny(['lastSubmittedAt']) || ('lastSubmittedAt' in data && isValidDateOrTimestamp(data.lastSubmittedAt))) &&
+        (!affected.hasAny(['lastSubmittedBy']) || ('lastSubmittedBy' in data && data.lastSubmittedBy is string && isCallerEmailMatch(data.lastSubmittedBy) && data.lastSubmittedBy.size() <= 254)) &&
+        (!affected.hasAny(['lastSubmissionId']) || ('lastSubmissionId' in data && data.lastSubmissionId is string && data.lastSubmissionId.size() > 0 && data.lastSubmissionId.size() <= 150)) &&
+        (!affected.hasAny(['firstSubmittedAt']) || (prev.get('firstSubmittedAt', null) == null && 'firstSubmittedAt' in data && isValidDateOrTimestamp(data.firstSubmittedAt))) &&
+        (!affected.hasAny(['isLateSubmission']) || ('isLateSubmission' in data && data.isLateSubmission is bool)) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isValidDateOrTimestamp(data.updatedAt)));
+    }
+
+    function isTaskSubmittableByCaller(companyId, taskData) {
+      return taskData.get('status', '') != 'cancelled' && (
+        isCallerEmailInList(taskData.get('assignedTo', [])) ||
+        isProjectPicOnly(companyId, taskData.get('projectId', ''))
+      );
+    }
+
+    function canSubmitToTask(companyId, taskId) {
+      return isCompanyMember(companyId) &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/tasks/$(taskId)) &&
+        isTaskSubmittableByCaller(
+          companyId,
+          get(/databases/$(database)/documents/companies/$(companyId)/tasks/$(taskId)).data
+        );
+    }
+
+    function isValidTaskSubmissionCreate(submissionId, data) {
+      return data.keys().hasOnly([
+          'id', 'cycleNumber', 'submittedBy', 'submittedByName',
+          'notes', 'files', 'submittedAt', 'isLateAtSubmission', 'reviewStatus'
+        ]) &&
+        data.keys().hasAll(['files', 'submittedBy']) &&
+        (!('id' in data) || (data.id is string && data.id == submissionId && data.id.size() <= 150)) &&
+        (!('cycleNumber' in data) || (data.cycleNumber is int && data.cycleNumber >= 1 && data.cycleNumber <= 1000)) &&
+        data.submittedBy is string && isCallerEmailMatch(data.submittedBy) && data.submittedBy.size() <= 254 &&
+        (!('submittedByName' in data) || (data.submittedByName is string && data.submittedByName.size() <= 150)) &&
+        (!('notes' in data) || (data.notes is string && data.notes.size() <= 5000)) &&
+        data.files is list && data.files.size() <= 50 &&
+        (!('submittedAt' in data) || isValidDateOrTimestamp(data.submittedAt)) &&
+        (!('isLateAtSubmission' in data) || data.isLateAtSubmission is bool) &&
+        (!('reviewStatus' in data) || (data.reviewStatus is string && data.reviewStatus == 'pending'));
+    }
+
+    function isValidDeviceMonitoringAssetStatus(data) {
+      return 'isDisabled' in data && data.isDisabled is bool &&
+        'isActive' in data && data.isActive is bool &&
+        data.isDisabled != data.isActive &&
+        'updatedAt' in data && isServerTimestamp(data.updatedAt);
+    }
+
+    function isValidDeviceMonitoringAdminCreate(data) {
+      return data.keys().hasOnly(['isDisabled', 'isActive', 'updatedAt']) &&
+        isValidDeviceMonitoringAssetStatus(data);
+    }
+
+    function isValidDeviceMonitoringAdminUpdate(data, prev) {
+      return data.diff(prev).affectedKeys().hasOnly(['isDisabled', 'isActive', 'updatedAt']) &&
+        isValidDeviceMonitoringAssetStatus(data);
+    }
+
+    // Assumed Data Model: /companies/{companyId}/archive_recaps/{recapId}
+    // Document ID: {type}_{YYYY}_{MM} (<= 64 chars)
+    // Required fields: type, year, month
+    // Optional fields: id, companyId, isSent, sentAt, sentByEmail, sentByName,
+    //   sentToEmail, isDeleted, deletedAt, deletedByEmail, deletedByName,
+    //   updatedAt, createdAt
+    // Immutable on update: id, companyId, type, year, month, createdAt
+    // One-time locks: once isSent == true, sent* fields are immutable;
+    //   once isDeleted == true, deleted* fields are immutable.
+    function isValidArchiveRecapData(companyId, recapId, data) {
+      return recapId is string &&
+        recapId.size() > 0 &&
+        recapId.size() <= 64 &&
+        data.keys().hasOnly([
+          'id', 'companyId', 'type', 'year', 'month',
+          'isSent', 'sentAt', 'sentByEmail', 'sentByName', 'sentToEmail',
+          'isDeleted', 'deletedAt', 'deletedByEmail', 'deletedByName',
+          'updatedAt', 'createdAt'
+        ]) &&
+        data.keys().hasAll(['type', 'year', 'month']) &&
+        (!('id' in data) || (data.id is string && data.id == recapId && data.id.size() <= 64)) &&
+        (!('companyId' in data) || (data.companyId is string && data.companyId == companyId)) &&
+        data.type is string && data.type in ['presence', 'leave', 'reimburse', 'tugas'] &&
+        data.year is int && data.year >= 2026 && data.year <= 2100 &&
+        data.month is int && data.month >= 1 && data.month <= 12 &&
+        recapId == (data.type + '_' + string(data.year) + '_' + (data.month < 10 ? '0' + string(data.month) : string(data.month))) &&
+        (!('isSent' in data) || data.isSent is bool) &&
+        (!('sentAt' in data) || data.sentAt == null || isValidDateOrTimestamp(data.sentAt)) &&
+        (!('sentByEmail' in data) || isValidNullableString(data.sentByEmail, 254)) &&
+        (!('sentByName' in data) || isValidNullableString(data.sentByName, 150)) &&
+        (!('sentToEmail' in data) || isValidNullableString(data.sentToEmail, 254)) &&
+        (!('isDeleted' in data) || data.isDeleted is bool) &&
+        (!('deletedAt' in data) || data.deletedAt == null || isValidDateOrTimestamp(data.deletedAt)) &&
+        (!('deletedByEmail' in data) || isValidNullableString(data.deletedByEmail, 254)) &&
+        (!('deletedByName' in data) || isValidNullableString(data.deletedByName, 150)) &&
+        (!('updatedAt' in data) || isValidDateOrTimestamp(data.updatedAt)) &&
+        (!('createdAt' in data) || isValidDateOrTimestamp(data.createdAt));
+    }
+
+    function isValidArchiveRecapCreate(companyId, recapId, data) {
+      let nextSent = data.get('isSent', false) == true;
+      let nextDeleted = data.get('isDeleted', false) == true;
+      return isValidArchiveRecapData(companyId, recapId, data) &&
+        (
+          nextSent
+            ? ('sentByEmail' in data && data.sentByEmail is string && data.sentByEmail.size() > 0 && isCallerEmailMatch(data.sentByEmail))
+            : (!('sentByEmail' in data) || data.sentByEmail == null || data.sentByEmail == '')
+        ) &&
+        (
+          nextDeleted
+            ? ('deletedByEmail' in data && data.deletedByEmail is string && data.deletedByEmail.size() > 0 && isCallerEmailMatch(data.deletedByEmail))
+            : (!('deletedByEmail' in data) || data.deletedByEmail == null || data.deletedByEmail == '')
+        );
+    }
+
+    function isValidArchiveRecapUpdate(companyId, recapId, data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevSent = prev.get('isSent', false) == true;
+      let nextSent = data.get('isSent', false) == true;
+      let prevDeleted = prev.get('isDeleted', false) == true;
+      let nextDeleted = data.get('isDeleted', false) == true;
+      return isValidArchiveRecapData(companyId, recapId, data) &&
+        affected.hasOnly([
+          'isSent', 'sentAt', 'sentByEmail', 'sentByName', 'sentToEmail',
+          'isDeleted', 'deletedAt', 'deletedByEmail', 'deletedByName',
+          'updatedAt'
+        ]) &&
+        (
+          prevSent
+            ? !affected.hasAny(['isSent', 'sentAt', 'sentByEmail', 'sentByName', 'sentToEmail'])
+            : (
+              nextSent
+                ? ('sentByEmail' in data && data.sentByEmail is string && data.sentByEmail.size() > 0 && isCallerEmailMatch(data.sentByEmail))
+                : (!affected.hasAny(['sentByEmail']) || !('sentByEmail' in data) || data.sentByEmail == null || data.sentByEmail == '')
+            )
+        ) &&
+        (
+          prevDeleted
+            ? !affected.hasAny(['isDeleted', 'deletedAt', 'deletedByEmail', 'deletedByName'])
+            : (
+              nextDeleted
+                ? ('deletedByEmail' in data && data.deletedByEmail is string && data.deletedByEmail.size() > 0 && isCallerEmailMatch(data.deletedByEmail))
+                : (!affected.hasAny(['deletedByEmail']) || !('deletedByEmail' in data) || data.deletedByEmail == null || data.deletedByEmail == '')
+            )
+        );
+    }
+
+    match /users/{userId} {
+      allow read: if isAuthenticated();
+      allow create: if isUserOwner(userId) && isValidUserSelfCreate(request.resource.data);
+      allow update: if isAuthenticated() && (
+        (isUserOwner(userId) && isValidUserSelfUpdate(request.resource.data, resource.data)) ||
+        (!isUserOwner(userId) && isValidCreditTransferReceive(request.resource.data, resource.data)) ||
+        isValidAdminUserStatusUpdate(userId, request.resource.data, resource.data)
+      );
+      allow delete: if false;
 
       match /notifications/{notifId} {
-        allow read: if isAuthenticated() && getUserEmail() == email;
-        allow update: if isAuthenticated() &&
-          getUserEmail() == email &&
-          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']);
+        allow read: if isUserOwner(userId);
+        allow update: if isUserOwner(userId) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']) &&
+          (!('isRead' in request.resource.data) || request.resource.data.isRead is bool) &&
+          (!('readAt' in request.resource.data) || isValidDateOrTimestamp(request.resource.data.readAt));
         allow create, delete: if false;
       }
 
       match /saved_contacts/{contactId} {
-        allow read: if isAuthenticated() && getUserEmail() == email;
-        allow update: if isAuthenticated() &&
-          getUserEmail() == email &&
+        allow read: if isUserOwner(userId);
+        allow update: if isUserOwner(userId) &&
           isValidSavedContactUpdate(request.resource.data, resource.data);
         allow create, delete: if false;
+      }
+
+      match /subscriptions/{subscriptionId} {
+        allow read: if isUserOwner(userId);
+        allow write: if false;
+      }
+
+      match /mitsu_ai/{docId} {
+        allow read, delete: if isUserOwner(userId);
+        allow create, update: if isUserOwner(userId) &&
+          isValidMitsuAiMessage(docId, request.resource.data);
+      }
+
+      match /log_token/{logId} {
+        allow read: if isUserOwner(userId);
+        allow create: if isAuthenticated() &&
+          isValidTokenLogCreate(userId, request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /storage/{fileId} {
+        allow read: if isUserOwner(userId);
+        allow write: if false;
       }
     }
 
@@ -265,55 +1620,130 @@ service cloud.firestore {
     }
 
     match /companies/{companyId} {
-      allow read: if isCompanyMember(companyId);
-      allow write: if false;
+      allow get: if isAuthenticated();
+      allow list: if false;
+      allow update: if (
+        isCompanyMember(companyId) &&
+        isValidCompanyMetadataUpdate(request.resource.data, resource.data)
+      ) || (
+        isCompanyAdmin(companyId) &&
+        isValidCompanyAdminUpdate(request.resource.data, resource.data)
+      );
+      allow create, delete: if false;
+
+      match /chat/{chatId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyMember(companyId) &&
+          isValidChatRoomCreate(chatId, request.resource.data);
+        allow update: if isCompanyMember(companyId) &&
+          isValidChatRoomUpdate(request.resource.data, resource.data);
+        allow delete: if isCompanyAdmin(companyId);
+
+        match /messages/{messageId} {
+          allow read: if isCompanyMember(companyId);
+          allow create: if isCompanyMember(companyId) &&
+            isValidChatMessageCreate(request.resource.data);
+          allow update: if isCompanyMember(companyId) &&
+            isValidChatMessageUpdate(request.resource.data, resource.data);
+          allow delete: if isCompanyAdmin(companyId);
+        }
+      }
+
+      match /event/{eventId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyAdmin(companyId) &&
+          isValidEventCreate(companyId, request.resource.data);
+        allow update: if isCompanyAdmin(companyId) &&
+          isValidEventUpdate(companyId, request.resource.data, resource.data);
+        allow delete: if isCompanyAdmin(companyId);
+      }
+
+      match /employee_location/{locId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyMember(companyId) &&
+          isValidEmployeeLocationCreate(companyId, request.resource.data);
+        allow update: if false;
+        allow delete: if isCompanyAdmin(companyId);
+      }
+
+      match /faceid/{faceId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyMember(companyId) &&
+          isValidFaceIdCreate(request.resource.data);
+        allow update: if isCompanyMember(companyId) &&
+          isCallerEmailMatch(resource.data.get('userEmail', '')) &&
+          isValidFaceIdUpdate(request.resource.data, resource.data);
+        allow delete: if false;
+      }
+
+      match /subscriptions/{subscriptionId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
+      }
 
       match /shifts/{shiftId} {
         allow read: if isCompanyMember(companyId);
-        allow write: if isCompanyAdmin(companyId);
+        allow create: if isCompanyAdmin(companyId) &&
+          isValidShiftCreate(companyId, request.resource.data);
+        allow update: if isCompanyAdmin(companyId) &&
+          isValidShiftUpdate(companyId, request.resource.data, resource.data);
+        allow delete: if isCompanyAdmin(companyId);
       }
 
       match /schedules/{scheduleId} {
         allow read: if isCompanyMember(companyId);
-        allow write: if isCompanyAdmin(companyId);
+        allow create: if isCompanyAdmin(companyId) &&
+          isValidScheduleCreate(companyId, request.resource.data);
+        allow update: if isCompanyAdmin(companyId) &&
+          isValidScheduleUpdate(companyId, request.resource.data, resource.data);
+        allow delete: if isCompanyAdmin(companyId);
       }
 
       match /employees/{employeeEmail} {
-        allow read: if isCompanyMember(companyId);
+        allow get: if isCompanyMember(companyId) || isUserOwner(employeeEmail);
+        allow list: if isCompanyMember(companyId);
         allow create: if isCompanyAdmin(companyId) &&
-          isValidEmployeeQuotaCreate(request.resource.data);
+          isValidEmployeeAdminCreate(companyId, request.resource.data);
         allow update: if isCompanyAdmin(companyId) &&
-          isValidEmployeeQuotaUpdate(request.resource.data, resource.data);
-        allow delete: if false;
+          isValidEmployeeAdminUpdate(companyId, request.resource.data, resource.data);
+        allow delete: if isCompanyAdmin(companyId) &&
+          resource != null &&
+          isExpiredEmployeeInvite(resource.data);
       }
 
       match /absensi/{attendanceId} {
-        allow read: if isCompanyAdmin(companyId) ||
-          (isCompanyMember(companyId) && (
-            resource.data.employeeEmail == getUserEmail() ||
-            resource.data.idKaryawan == getUserEmail() ||
-            resource.data.idKaryawan == request.auth.uid
-          ));
-        allow write: if false;
+        allow read: if isCompanyMember(companyId);
+        allow update: if isCompanyMember(companyId) &&
+          isAttendanceOwner(resource.data) &&
+          isValidAttendanceAutoCheckoutUpdate(request.resource.data, resource.data);
+        allow create, delete: if false;
       }
 
       match /overtimes/{overtimeId} {
-        allow read: if isCompanyAdmin(companyId) ||
-          (isCompanyMember(companyId) && (
-            resource.data.employeeEmail == getUserEmail() ||
-            resource.data.idKaryawan == getUserEmail() ||
-            resource.data.idKaryawan == request.auth.uid
-          ));
+        allow read: if isCompanyMember(companyId);
         allow write: if false;
       }
 
-      match /leaves/{leaveId} {
+      match /overtime_requests/{requestId} {
         allow read: if isCompanyAdmin(companyId) ||
-          (isCompanyMember(companyId) && isLeaveOwner(resource.data));
+          (isCompanyMember(companyId) && isOvertimeRequestOwner(resource.data));
+        allow create: if isCompanyMember(companyId) &&
+          isValidOvertimeRequestCreate(request.resource.data);
+        allow update: if isCompanyAdmin(companyId) &&
+          !isOvertimeRequestOwner(resource.data) &&
+          isValidOvertimeAdminUpdate(request.resource.data, resource.data);
+        allow delete: if isCompanyMember(companyId) &&
+          isOvertimeRequestOwner(resource.data) &&
+          !isOvertimeLockedStatus(resource.data.get('status', ''));
+      }
+
+      match /leaves/{leaveId} {
+        allow read: if isCompanyMember(companyId);
         allow create: if isCompanyMember(companyId) &&
           isValidLeaveCreate(request.resource.data);
         allow update: if (
             isCompanyAdmin(companyId) &&
+            !isLeaveOwner(resource.data) &&
             isValidLeaveAdminUpdate(request.resource.data, resource.data)
           ) || (
             isCompanyMember(companyId) &&
@@ -326,23 +1756,80 @@ service cloud.firestore {
       }
 
       match /reimbursements/{reimburseId} {
-        allow read: if isCompanyAdmin(companyId) ||
-          (isCompanyMember(companyId) && resource.data.userId == getUserEmail());
-        allow write: if false;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyMember(companyId) && (
+          isValidReimbursementCreate(request.resource.data) ||
+          isValidTaskPayoutReimbursementCreate(companyId, reimburseId, request.resource.data)
+        );
+        allow update: if isCompanyMember(companyId) &&
+          isReimbursementPayer(companyId, resource.data) &&
+          isValidReimbursementPaymentUpdate(request.resource.data, resource.data);
+        allow delete: if isCompanyMember(companyId) &&
+          !isReimbursementPaidStatus(resource.data.get('status', '')) &&
+          (
+            isReimbursementOwner(resource.data) ||
+            (
+              'sourceProjectId' in resource.data &&
+              resource.data.sourceProjectId is string &&
+              resource.data.sourceProjectId.size() > 0 &&
+              isProjectPicOnly(companyId, resource.data.sourceProjectId)
+            )
+          );
+      }
+
+      match /files/{fileId} {
+        allow read: if isCompanyMember(companyId);
+        allow update: if isCompanyMember(companyId) &&
+          isValidCompanyFileMetadataUpdate(request.resource.data, resource.data);
+        allow create, delete: if false;
+      }
+
+      match /logs/{logId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyMember(companyId) &&
+          isValidCompanyLog(request.resource.data);
+        allow update, delete: if false;
       }
 
       match /projects/{projectId} {
         allow read: if isCompanyMember(companyId);
-        allow write: if false;
+        allow create: if isCompanyAdmin(companyId) &&
+          isValidProjectCreate(companyId, projectId, request.resource.data);
+        allow update: if (
+            isCompanyMember(companyId) &&
+            isProjectPicData(resource.data) &&
+            isValidProjectPicStatsUpdate(request.resource.data, resource.data)
+          ) || (
+            isCompanyAdmin(companyId) &&
+            isValidProjectAdminUpdate(request.resource.data, resource.data)
+          );
+        allow delete: if isCompanyAdmin(companyId);
       }
 
       match /tasks/{taskId} {
         allow read: if isCompanyMember(companyId);
-        allow write: if false;
+        allow create: if isCompanyMember(companyId) &&
+          isProjectPicOnly(companyId, request.resource.data.get('projectId', '')) &&
+          isValidTaskV3Create(companyId, taskId, request.resource.data);
+        allow update: if isCompanyMember(companyId) && (
+            (
+              isProjectPicOnly(companyId, resource.data.get('projectId', '')) &&
+              isValidTaskPicUpdate(request.resource.data, resource.data)
+            ) || (
+              isCallerEmailInList(resource.data.get('assignedTo', [])) &&
+              isValidTaskAssigneeSubmitUpdate(request.resource.data, resource.data)
+            )
+          );
+        allow delete: if (
+            isCompanyMember(companyId) &&
+            isProjectPicOnly(companyId, resource.data.get('projectId', ''))
+          ) || isCompanyAdmin(companyId);
 
         match /submissions/{submissionId} {
           allow read: if isCompanyMember(companyId);
-          allow write: if false;
+          allow create: if canSubmitToTask(companyId, taskId) &&
+            isValidTaskSubmissionCreate(submissionId, request.resource.data);
+          allow update, delete: if false;
         }
 
         match /events/{eventId} {
@@ -354,42 +1841,34 @@ service cloud.firestore {
       match /point_ledger/{entryId} {
         allow read: if isCompanyAdmin(companyId) ||
           (isCompanyMember(companyId) && (
-            resource.data.employeeEmail == getUserEmail() ||
-            isProjectPic(companyId, resource.data.projectId)
+            isCallerEmailMatch(resource.data.get('employeeEmail', '')) ||
+            isProjectPicOnly(companyId, resource.data.get('projectId', ''))
           ));
         allow write: if false;
       }
 
       match /performance_monthly/{summaryId} {
         allow read: if isCompanyAdmin(companyId) ||
-          (isCompanyMember(companyId) && resource.data.employeeEmail == getUserEmail());
+          (isCompanyMember(companyId) && isCallerEmailMatch(resource.data.get('employeeEmail', '')));
         allow write: if false;
       }
 
       match /project_performance/{summaryId} {
         allow read: if isCompanyAdmin(companyId) ||
           (isCompanyMember(companyId) && (
-            resource.data.employeeEmail == getUserEmail() ||
-            isProjectPic(companyId, resource.data.projectId)
+            isCallerEmailMatch(resource.data.get('employeeEmail', '')) ||
+            isProjectPicOnly(companyId, resource.data.get('projectId', ''))
           ));
         allow write: if false;
       }
 
-      match /logs/{logId} {
+      match /archive_recaps/{recapId} {
         allow read: if isCompanyAdmin(companyId);
-        allow create: if isCompanyMember(companyId) &&
-          isValidCompanyLog(request.resource.data);
-        allow update, delete: if false;
-      }
-
-      match /files/{fileId} {
-        allow read: if isCompanyMember(companyId);
-        allow write: if false;
-      }
-
-      match /messages/{messageId} {
-        allow read, create: if isCompanyMember(companyId);
-        allow update, delete: if isCompanyAdmin(companyId);
+        allow create: if isCompanyAdmin(companyId) &&
+          isValidArchiveRecapCreate(companyId, recapId, request.resource.data);
+        allow update: if isCompanyAdmin(companyId) &&
+          isValidArchiveRecapUpdate(companyId, recapId, request.resource.data, resource.data);
+        allow delete: if false;
       }
 
       // ============================================================
@@ -398,7 +1877,14 @@ service cloud.firestore {
 
       match /device_monitoring/{deviceId} {
         allow read: if isCompanyMember(companyId);
-        allow create, update: if isOwnTelemetryWrite(companyId);
+        allow create: if isOwnTelemetryWrite(companyId) || (
+          isCompanyAdmin(companyId) &&
+          isValidDeviceMonitoringAdminCreate(request.resource.data)
+        );
+        allow update: if isOwnTelemetryWrite(companyId) || (
+          isCompanyAdmin(companyId) &&
+          isValidDeviceMonitoringAdminUpdate(request.resource.data, resource.data)
+        );
         allow delete: if isCompanyAdmin(companyId);
 
         match /live_metrics/{metricId} {
@@ -422,17 +1908,17 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
       match /activity_timeline/{entryId} {
         allow read: if isCompanyMember(companyId);
         allow create: if isCompanyMember(companyId) &&
-          request.resource.data.userId == request.auth.uid;
+          request.resource.data.get('userId', '') == request.auth.uid;
         allow update: if isCompanyMember(companyId) &&
-          request.resource.data.userId == request.auth.uid &&
-          resource.data.userId == request.auth.uid;
+          request.resource.data.get('userId', '') == request.auth.uid &&
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
@@ -440,7 +1926,7 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
@@ -455,7 +1941,7 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
@@ -463,7 +1949,7 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
@@ -471,7 +1957,15 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
+        allow delete: if isCompanyAdmin(companyId);
+      }
+
+      match /employee_behavior_yearly/{yearlyId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
@@ -479,7 +1973,7 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
 
@@ -487,9 +1981,13 @@ service cloud.firestore {
         allow read: if isCompanyMember(companyId);
         allow create: if isOwnTelemetryWrite(companyId);
         allow update: if isOwnTelemetryWrite(companyId) &&
-          resource.data.userId == request.auth.uid;
+          isOwnExistingTelemetryDoc(resource.data);
         allow delete: if isCompanyAdmin(companyId);
       }
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
     }
   }
 }
