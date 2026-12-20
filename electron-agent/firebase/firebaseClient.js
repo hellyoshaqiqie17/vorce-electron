@@ -1,7 +1,7 @@
 "use strict";
 
 const { initializeApp, getApps, getApp } = require("firebase/app");
-const { getFirestore } = require("firebase/firestore");
+const { getFirestore } = require("firebase/firestore/lite");
 const { getDatabase } = require("firebase/database");
 const fs = require("fs");
 const path = require("path");
@@ -32,6 +32,50 @@ let realtimeDbInstance = null;
 let authReadyPromise = null;
 let explicitSignOutInProgress = false;
 let storageWriteQueue = Promise.resolve();
+let lastAuthRestoreError = "";
+
+const PERMANENT_AUTH_ERRORS = new Set([
+  "INVALID_REFRESH_TOKEN",
+  "TOKEN_EXPIRED",
+  "USER_DISABLED",
+  "USER_NOT_FOUND",
+  "INVALID_GRANT",
+]);
+
+function getFirebaseAuthStorageKey() {
+  return `firebase:authUser:${config.firebase.apiKey}:[DEFAULT]`;
+}
+
+function buildPersistedUserRecord({ uid, email, displayName, refreshToken, accessToken, expirationTime, savedAt }) {
+  if (!uid || !refreshToken) return null;
+  const now = Date.now();
+  return JSON.stringify({
+    uid,
+    email: email || "",
+    emailVerified: true,
+    displayName: displayName || "",
+    isAnonymous: false,
+    providerData: [
+      {
+        providerId: "google.com",
+        uid,
+        displayName: displayName || "",
+        email: email || "",
+        phoneNumber: null,
+        photoURL: null,
+      },
+    ],
+    stsTokenManager: {
+      refreshToken,
+      accessToken: accessToken || "",
+      expirationTime: Number.isFinite(Number(expirationTime)) ? Number(expirationTime) : 0,
+    },
+    createdAt: String(savedAt || now),
+    lastLoginAt: String(now),
+    apiKey: config.firebase.apiKey,
+    appName: "[DEFAULT]",
+  });
+}
 
 function getStoragePath() {
   return path.join(app.getPath("userData"), "vlinked-auth-session.bin");
@@ -124,7 +168,31 @@ const customStorage = {
     await storageWriteQueue;
     try {
       const data = readStorageMapSync();
-      return data[key] ?? null;
+      if (data[key] != null) return data[key];
+
+      // Recovery for macOS OS updates / Keychain resets where vlinked-auth-session was cleared or unreadable
+      // while vlinked-auth-creds still holds a valid Firebase refreshToken.
+      if (key === getFirebaseAuthStorageKey() && !explicitSignOutInProgress) {
+        const savedCreds = tokenStore.loadAuthCredentials();
+        const cached = tokenStore.getCachedSession();
+        const uid = savedCreds?.uid || cached?.uid || "";
+        if (uid && savedCreds?.refreshToken) {
+          const synthesized = buildPersistedUserRecord({
+            uid,
+            email: savedCreds.email || cached?.email || tokenStore.getDisplayEmail() || "",
+            displayName: savedCreds.displayName || cached?.displayName || "",
+            refreshToken: savedCreds.refreshToken,
+            accessToken: tokenStore.loadToken() || "",
+            expirationTime: 0, // force Firebase Auth SDK to refresh via securetoken automatically
+            savedAt: savedCreds.savedAt,
+          });
+          if (synthesized) {
+            log.info("Synthesized Firebase Auth persistence entry from saved refreshToken", { uid });
+            return synthesized;
+          }
+        }
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -249,7 +317,7 @@ async function tryRestoreFromSavedCredentials(auth) {
     }
   }
 
-  // Attempt 2: Exchange Firebase refreshToken for fresh ID token so cached session stays valid
+  // Attempt 2: Exchange Firebase refreshToken for fresh ID token AND re-hydrate Firebase Auth SDK user
   if (savedCreds.refreshToken) {
     try {
       log.info("Refreshing Firebase ID token from saved refreshToken...");
@@ -263,23 +331,72 @@ async function tryRestoreFromSavedCredentials(auth) {
       );
       const data = await res.json();
       if (res.ok && data.id_token) {
+        const uid = data.user_id || savedCreds.uid || tokenStore.getCachedSession()?.uid || "";
+        const nextRefreshToken = data.refresh_token || savedCreds.refreshToken;
+        const expiresInSec = Math.max(60, Number(data.expires_in) || 3600);
+        const expirationTime = Date.now() + expiresInSec * 1000;
+
         tokenStore.saveToken(data.id_token);
         tokenStore.saveAuthCredentials({
           ...savedCreds,
-          refreshToken: data.refresh_token || savedCreds.refreshToken,
-          uid: data.user_id || savedCreds.uid || "",
+          refreshToken: nextRefreshToken,
+          uid,
           savedAt: Date.now(),
         });
-        log.info("Refreshed ID token from saved Firebase refreshToken", { uid: data.user_id || savedCreds.uid });
+        log.info("Refreshed ID token from saved Firebase refreshToken", { uid });
+
+        // Write valid firebase:authUser record and re-hydrate Firebase Auth SDK so Firestore/RTDB receive request.auth
+        const cached = tokenStore.getCachedSession();
+        const serializedUser = buildPersistedUserRecord({
+          uid,
+          email: savedCreds.email || cached?.email || tokenStore.getDisplayEmail() || "",
+          displayName: savedCreds.displayName || cached?.displayName || "",
+          refreshToken: nextRefreshToken,
+          accessToken: data.id_token,
+          expirationTime,
+          savedAt: savedCreds.savedAt,
+        });
+        if (serializedUser) {
+          await customStorage.setItem(getFirebaseAuthStorageKey(), serializedUser);
+          if (typeof auth._initializeWithPersistence === "function") {
+            try {
+              auth._initializeWithPersistence([getReactNativePersistence(customStorage)]);
+              if (typeof auth.authStateReady === "function") {
+                await auth.authStateReady();
+              }
+              if (auth.currentUser) {
+                lastAuthRestoreError = "";
+                log.info("Re-hydrated Firebase Auth SDK user from refreshed token", { uid: auth.currentUser.uid });
+                return auth.currentUser;
+              }
+            } catch (hydrateErr) {
+              log.warn("Re-hydrating Firebase Auth SDK after refreshToken exchange failed", { err: hydrateErr.message });
+            }
+          }
+        }
       } else {
-        log.warn("Firebase refreshToken exchange failed", { status: res.status, msg: data?.error?.message });
+        const errCode = String(data?.error?.message || "").toUpperCase();
+        lastAuthRestoreError = errCode || `HTTP ${res.status}`;
+        log.warn("Firebase refreshToken exchange failed", { status: res.status, msg: errCode });
+        // If Google permanently revoked the refresh token, clear dead zombie session so user is prompted to re-login cleanly
+        if (res.status === 400 && PERMANENT_AUTH_ERRORS.has(errCode)) {
+          log.warn("Refresh token permanently invalid; clearing stale cached session so user can re-authenticate");
+          tokenStore.clearToken();
+          tokenStore.clearAuthCredentials();
+          tokenStore.setCachedSession(null);
+        }
       }
     } catch (err) {
+      lastAuthRestoreError = err.message || "Network error during token refresh";
       log.warn("Firebase refreshToken exchange network warning", { err: err.message });
     }
   }
 
   return auth.currentUser || null;
+}
+
+function getLastAuthRestoreError() {
+  return lastAuthRestoreError;
 }
 
 function getAuthReadyPromise() {
@@ -413,5 +530,9 @@ module.exports = {
   getAuthReadyPromise,
   signInWithGoogleCredential,
   waitForAuthenticatedUser,
+  tryRestoreFromSavedCredentials,
+  getLastAuthRestoreError,
   signOutFirebase,
+  buildPersistedUserRecord,
+  getFirebaseAuthStorageKey,
 };

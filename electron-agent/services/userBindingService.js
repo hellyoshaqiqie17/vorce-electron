@@ -8,7 +8,7 @@ const {
   where,
   limit,
   getDocs,
-} = require("firebase/firestore");
+} = require("firebase/firestore/lite");
 const firebaseClient = require("../firebase/firebaseClient");
 const tokenStore = require("./tokenStore");
 const { make } = require("../utils/logger");

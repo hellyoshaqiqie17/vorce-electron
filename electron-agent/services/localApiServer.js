@@ -2,12 +2,12 @@
 
 const crypto = require("crypto");
 const express = require("express");
-const { Timestamp } = require("firebase/firestore");
+const { Timestamp } = require("firebase/firestore/lite");
 const firebaseClient = require("../firebase/firebaseClient");
-const tokenStore = require("./tokenStore");
 const monitoringStore = require("./firestoreMonitoringStore");
 const intelligenceStore = require("./firestoreIntelligenceStore");
 const localApiClient = require("./localApiClient");
+const diagnosticsService = require("./diagnosticsService");
 const { make } = require("../utils/logger");
 
 const log = make("localApiServer");
@@ -32,16 +32,28 @@ function asyncRoute(handler) {
 
 async function requireFirebaseUser() {
   try {
-    return await firebaseClient.waitForAuthenticatedUser();
-  } catch (err) {
-    const cached = tokenStore.getCachedSession();
-    if (cached?.uid && cached?.companyId) {
-      return { uid: cached.uid, email: cached.email || "" };
-    }
-    err.status = 401;
-    err.message = err.message || "Firebase user belum terautentikasi.";
-    throw err;
+    await firebaseClient.getAuthReadyPromise();
+    const user = await firebaseClient.waitForAuthenticatedUser(6000);
+    if (user) return user;
+  } catch (_) {
+    /* attempt credential restoration below */
   }
+
+  try {
+    const restored = await firebaseClient.tryRestoreFromSavedCredentials(firebaseClient.getAuthInstance());
+    if (restored) return restored;
+  } catch (restoreErr) {
+    log.warn("requireFirebaseUser credential restore failed", { err: restoreErr.message });
+  }
+
+  const restoreReason = firebaseClient.getLastAuthRestoreError();
+  const msg = restoreReason
+    ? `Firebase Auth SDK belum aktif (${restoreReason}). Silakan login ulang.`
+    : "Firebase user belum terautentikasi (auth.currentUser kosong). Silakan login ulang.";
+  const err = new Error(msg);
+  err.status = 401;
+  diagnosticsService.recordFirestoreWrite("auth_check", false, err);
+  throw err;
 }
 
 function normalizeMetric(metric) {
@@ -57,7 +69,7 @@ function normalizeMetric(metric) {
 function createApp() {
   const app = express();
   app.disable("x-powered-by");
-  app.use(express.json({ limit: "128kb" }));
+  app.use(express.json({ limit: "1mb" }));
   app.use(ensureAuthenticated);
 
   app.get("/api/health", (_req, res) => {

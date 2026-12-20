@@ -658,13 +658,19 @@ async function afterLogin(session) {
     if (start.ok) {
       setStatus(true);
       if (start.deviceId) setText(els.deviceIdCompact, start.deviceId);
+      if (start.error) {
+        setText(els.syncMode, `Sync retry: ${start.error}`);
+      }
     } else {
       const status = await api.invoke("monitor:status");
       if (status?.ok && status.data?.running) {
         setStatus(true);
         if (status.data.deviceId) setText(els.deviceIdCompact, status.data.deviceId);
       } else {
-        showLoginError(start.error || "Gagal memulai monitor.");
+        const errMsg = start.error || "Gagal memulai monitor.";
+        setText(els.statusText, "Perlu Sinkronisasi");
+        setText(els.syncMode, errMsg);
+        showLoginError(errMsg);
       }
     }
     dashboardEntered = true;

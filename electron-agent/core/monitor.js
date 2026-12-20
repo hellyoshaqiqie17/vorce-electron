@@ -133,6 +133,10 @@ async function tick() {
   }
   const deviceId = state.deviceId;
 
+  if (!state.firestoreSynced && typeof deviceService.syncRegistrationIfNeeded === "function") {
+    deviceService.syncRegistrationIfNeeded().catch(() => {});
+  }
+
   try {
     realtimePresenceStore.startCommandListener(state.binding.companyId, deviceId);
   } catch (err) {

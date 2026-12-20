@@ -204,34 +204,36 @@ function getWifiDiagnostics(locationServices) {
   const wifiNativePath = networkCollector.wifiNativePath;
   const wifiNativeExists = networkCollector.wifiNativeExists;
 
+  const isDarwin = process.platform === "darwin";
   const result = {
     wifiCollectorStatus: wifiCollectorStatus,
     ssid: cachedWifiSsid || "",
     bssid: cachedWifiBssid || "",
-    interface: cachedWifiIface || "en0",
+    interface: cachedWifiIface || (isDarwin ? "en0" : "Wi-Fi"),
     permissionStatus: locationServices ? "granted" : "denied",
     locationGranted: !!locationServices,
-    nativeAddonPath: wifiNativePath || "",
-    nativeAddonExists: !!wifiNativeExists,
-    nativeAddonLoaded: wifiNative !== null && !wifiNativeIsStub,
-    nativeAddonIsStub: !!wifiNativeIsStub,
-    nativeAddonLoadError: wifiNativeError ? `${wifiNativeError.message}\nStack: ${wifiNativeError.stack}` : "",
+    nativeAddonPath: isDarwin ? (wifiNativePath || "") : "",
+    nativeAddonExists: isDarwin ? !!wifiNativeExists : false,
+    nativeAddonLoaded: isDarwin ? (wifiNative !== null && !wifiNativeIsStub) : false,
+    nativeAddonIsStub: isDarwin ? !!wifiNativeIsStub : false,
+    nativeAddonLoadError: isDarwin && wifiNativeError ? `${wifiNativeError.message}\nStack: ${wifiNativeError.stack}` : "",
     isRedacted: false,
-    lastError: wifiNativeError ? `Native addon failed to load: ${wifiNativeError.message}\nStack: ${wifiNativeError.stack}` : cachedWifiError,
+    lastError: isDarwin && wifiNativeError ? `Native addon failed to load: ${wifiNativeError.message}\nStack: ${wifiNativeError.stack}` : cachedWifiError,
     rawCollectorOutput: "",
     collectorMethod: "system_profiler SPAirPortDataType",
     macOSVersion: ""
   };
 
-  if (process.platform !== "darwin") {
+  if (!isDarwin) {
     result.permissionStatus = "granted";
+    result.lastError = "";
     if (process.platform === "win32") {
       result.collectorMethod = "netsh wlan show interfaces";
       try {
         const out = execSync("netsh wlan show interfaces", { timeout: 2000, encoding: "utf8" });
         result.rawCollectorOutput = out;
         const ssidMatch = out.match(/^\s*SSID\s*:\s*(.+)$/m);
-        const bssidMatch = out.match(/^\s*BSSID\s*:\s*(.+)$/m);
+        const bssidMatch = out.match(/^\s*(?:AP\s+)?BSSID\s*:\s*(.+)$/m);
         const interfaceMatch = out.match(/^\s*Name\s*:\s*(.+)$/m);
         if (ssidMatch) result.ssid = ssidMatch[1].trim();
         if (bssidMatch) result.bssid = bssidMatch[1].trim();
@@ -378,6 +380,13 @@ async function getReport(rendererLocationStatus, deviceService, authService, mon
   const regState = deviceService ? deviceService.getRegistrationState() : null;
   const session = authService ? authService.currentSession() : null;
   const monitorRunning = monitor ? monitor.isRunning() : false;
+  let sdkUser = null;
+  try {
+    const firebaseClient = require("../firebase/firebaseClient");
+    sdkUser = firebaseClient.getCurrentUser();
+  } catch (_) {
+    sdkUser = null;
+  }
 
   // Compile Section 1: Agent Status
   const lastHeartbeat = firestoreWrites.find(w => w.collection === "heartbeat")?.timestamp || "";
@@ -389,13 +398,15 @@ async function getReport(rendererLocationStatus, deviceService, authService, mon
     agentVersion: app.getVersion(),
     platform: process.platform,
     osVersion: os.release(),
-    deviceId: regState?.deviceId || "",
-    userId: regState?.binding?.userId || session?.uid || "",
-    companyId: regState?.binding?.companyId || "",
+    deviceId: regState?.deviceId || deviceService?.getDeviceId?.() || session?.deviceId || "",
+    userId: regState?.binding?.userId || sdkUser?.uid || session?.uid || "",
+    companyId: regState?.binding?.companyId || session?.companyId || "",
 
     agentRunning: true,
     monitorRunning: monitorRunning,
     intelligenceRunning: monitorRunning,
+    firestoreSynced: Boolean(regState?.firestoreSynced),
+    lastRegistrationError: regState?.lastError || "",
 
     lastHeartbeat,
     lastPresenceUpdate: lastPresenceAcknowledged || lastPresenceSent,
@@ -442,17 +453,18 @@ async function getReport(rendererLocationStatus, deviceService, authService, mon
   const firebase = {
     authentication: {
       signedIn: !!session?.hasToken,
-      uid: session?.userId || "",
-      email: session?.email || ""
+      sdkUserActive: Boolean(sdkUser),
+      uid: sdkUser?.uid || session?.uid || session?.userId || "",
+      email: sdkUser?.email || session?.email || ""
     },
     firestore: {
       connected: firestoreConnected,
-      lastWrite: firestoreWrites[0]?.timestamp || "",
+      lastWrite: firestoreWrites.find(w => w.success)?.timestamp || firestoreWrites[0]?.timestamp || "",
       lastError: lastFirestoreError
     },
     realtimeDatabase: {
       connected: rtdbConnected,
-      lastWrite: rtdbWrites[0]?.lastWrite || "",
+      lastWrite: rtdbWrites.find(w => w.success)?.lastWrite || rtdbWrites[0]?.lastWrite || "",
       lastRead: "", // RTDB is write-mostly from the agent, read only on commands
       lastError: lastRtdbError
     }

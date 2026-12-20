@@ -46,7 +46,7 @@ const config = {
   firestoreStatsSummaryOnStop: process.env.VORCE_FIRESTORE_STATS_ON_STOP !== "false",
 
   http: {
-    timeoutMs: 15_000,
+    timeoutMs: 25_000,
     retries: 3,
     retryBaseDelayMs: 1_000,
   },

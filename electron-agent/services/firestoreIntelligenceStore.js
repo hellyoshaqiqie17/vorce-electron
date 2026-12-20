@@ -19,7 +19,7 @@ const {
   serverTimestamp,
   Timestamp,
   increment,
-} = require("firebase/firestore");
+} = require("firebase/firestore/lite");
 const firebaseClient = require("../firebase/firebaseClient");
 const { make } = require("../utils/logger");
 const diagnosticsService = require("./diagnosticsService");

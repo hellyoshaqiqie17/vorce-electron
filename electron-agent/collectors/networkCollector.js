@@ -20,48 +20,57 @@ let wifiNativePath = "";
 let wifiNativeExists = false;
 let wifiNativeIsStub = true; // true until real .node binary is confirmed loaded
 
-try {
-  // Resolve the path to the compiled .node file
-  wifiNativePath = require.resolve("wifi-native/build/Release/wifi_native.node");
-  
-  // If it's resolved inside app.asar, use the app.asar.unpacked path which is the real file on disk
-  if (wifiNativePath.includes("app.asar") && !wifiNativePath.includes("app.asar.unpacked")) {
-    const unpacked = wifiNativePath.replace("app.asar", "app.asar.unpacked");
-    if (fs.existsSync(unpacked)) {
-      wifiNativePath = unpacked;
+const IS_DARWIN = os.platform() === "darwin";
+
+if (IS_DARWIN) {
+  try {
+    // Resolve the path to the compiled .node file (macOS CoreWLAN native addon only)
+    wifiNativePath = require.resolve("wifi-native/build/Release/wifi_native.node");
+
+    // If it's resolved inside app.asar, use the app.asar.unpacked path which is the real file on disk
+    if (wifiNativePath.includes("app.asar") && !wifiNativePath.includes("app.asar.unpacked")) {
+      const unpacked = wifiNativePath.replace("app.asar", "app.asar.unpacked");
+      if (fs.existsSync(unpacked)) {
+        wifiNativePath = unpacked;
+      }
     }
+    wifiNativeExists = fs.existsSync(wifiNativePath);
+  } catch (err) {
+    wifiNativeError = err;
   }
-  wifiNativeExists = fs.existsSync(wifiNativePath);
-} catch (err) {
-  wifiNativeError = err;
+
+  console.log("Addon path:", wifiNativePath);
+  console.log("Exists:", wifiNativeExists);
 }
 
-// 5. Print startup logs
-console.log("Addon path:", wifiNativePath);
-console.log("Exists:", wifiNativeExists);
-
 function loadNativeAddon() {
+  if (!IS_DARWIN) {
+    wifiNative = null;
+    wifiNativeError = null;
+    wifiNativeIsStub = true;
+    return null;
+  }
   try {
     const nativePkg = require("wifi-native");
     wifiNative = nativePkg;
     wifiNativeError = nativePkg.loadError || null;
     wifiNativeIsStub = nativePkg.isStub !== false; // only false when real .node loaded
-    if (wifiNativeIsStub && os.platform() === "darwin") {
+    if (wifiNativeIsStub) {
       console.warn("[NetworkCollector] wifi-native loaded as STUB (real .node binary not available)");
     }
     return wifiNative;
   } catch (err) {
     wifiNativeError = err;
     wifiNativeIsStub = true;
-    if (os.platform() === "darwin") {
-      console.error("[NetworkCollector] Native CoreWLAN addon failed to load. Full error:", err);
-    }
+    console.error("[NetworkCollector] Native CoreWLAN addon failed to load. Full error:", err);
     return null;
   }
 }
 
-// Initial load of the native module
-loadNativeAddon();
+// Initial load of the native module (macOS only)
+if (IS_DARWIN) {
+  loadNativeAddon();
+}
 
 /**
  * Attempt to read the SSID via macOS CoreWLAN framework using osascript Objective-C bridge.

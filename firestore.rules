@@ -2,216 +2,494 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    function isRootAdmin() {
-      return request.auth.token.email == 'doni.smpn1@gmail.com';
+    function isAuthenticated() {
+      return request.auth != null && request.auth.token.email != null;
     }
 
-    function isSuperAdmin() {
-      return exists(/databases/$(database)/documents/super_admins/$(request.auth.token.email));
+    function getUserEmail() {
+      return request.auth.token.email;
     }
 
-    function isAdmin() {
-      return request.auth != null && (isRootAdmin() || isSuperAdmin());
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(getUserEmail()));
     }
 
-    function isDemoCompany(companyId) {
-      return companyId == 'CDEMO001';
+    function getUserDoc() {
+      return get(/databases/$(database)/documents/users/$(getUserEmail()));
     }
 
-    function userProfile() {
-      return get(/databases/$(database)/documents/users/$(request.auth.token.email));
+    function hasUserDocByUid() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
-    function hasUserProfile() {
-      return request.auth != null
-        && exists(/databases/$(database)/documents/users/$(request.auth.token.email));
+    function getUserDocByUid() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid));
     }
 
-    function belongsToCompany(companyId) {
-      return request.auth != null
-        && hasUserProfile()
-        && userProfile().data.idCompany == companyId;
+    function userDocMatchesCompany(companyId) {
+      return (
+        hasUserDoc() && (
+          getUserDoc().data.get('idCompany', '') == companyId ||
+          getUserDoc().data.get('companyId', '') == companyId
+        )
+      ) || (
+        hasUserDocByUid() && (
+          getUserDocByUid().data.get('idCompany', '') == companyId ||
+          getUserDocByUid().data.get('companyId', '') == companyId
+        )
+      );
+    }
+
+    function isCompanyMember(companyId) {
+      return isAuthenticated() && (
+        exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())) ||
+        userDocMatchesCompany(companyId)
+      );
+    }
+
+    function isCompanyAdmin(companyId) {
+      return isAuthenticated() && (
+        (
+          exists(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())) &&
+          get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data.role == "admin" &&
+          get(/databases/$(database)/documents/companies/$(companyId)/employees/$(getUserEmail())).data.status == "active"
+        ) ||
+        (
+          hasUserDoc() &&
+          (getUserDoc().data.get('idCompany', '') == companyId || getUserDoc().data.get('companyId', '') == companyId) &&
+          getUserDoc().data.get('role', '') == "admin"
+        ) ||
+        (
+          hasUserDocByUid() &&
+          (getUserDocByUid().data.get('idCompany', '') == companyId || getUserDocByUid().data.get('companyId', '') == companyId) &&
+          getUserDocByUid().data.get('role', '') == "admin"
+        )
+      );
+    }
+
+    function isOwnTelemetryWrite(companyId) {
+      return isCompanyMember(companyId) &&
+        request.resource.data.companyId == companyId &&
+        request.resource.data.userId == request.auth.uid;
+    }
+
+    function isProjectPic(companyId, projectId) {
+      return isCompanyMember(companyId) &&
+        exists(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)) &&
+        (getUserEmail() in get(/databases/$(database)/documents/companies/$(companyId)/projects/$(projectId)).data.picEmails);
+    }
+
+    function isServerTimestamp(val) {
+      return val is timestamp && val == request.time;
+    }
+
+    function isValidDateOrTimestamp(val) {
+      return (val is string && val.size() > 0 && val.size() <= 64) ||
+        (val is timestamp);
+    }
+
+    function isValidNullableString(val, maxLen) {
+      return val == null || (val is string && val.size() <= maxLen);
+    }
+
+    function isValidLokasiMap(lokasi) {
+      return lokasi is map &&
+        lokasi.keys().hasOnly(['address', 'lat', 'long']) &&
+        (!('address' in lokasi) || (lokasi.address is string && lokasi.address.size() <= 500)) &&
+        (!('lat' in lokasi) || (lokasi.lat is number && lokasi.lat >= -90 && lokasi.lat <= 90)) &&
+        (!('long' in lokasi) || (lokasi.long is number && lokasi.long >= -180 && lokasi.long <= 180));
+    }
+
+    function isValidSavedContactUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly(['namaKontak', 'lokasi', 'noHP', 'noWA', 'fotoKontak', 'size', 'updatedAt']) &&
+        (!affected.hasAny(['namaKontak']) || ('namaKontak' in data && data.namaKontak is string && data.namaKontak.size() <= 200)) &&
+        (!affected.hasAny(['noHP']) || ('noHP' in data && data.noHP is string && data.noHP.size() <= 50)) &&
+        (!affected.hasAny(['noWA']) || ('noWA' in data && data.noWA is string && data.noWA.size() <= 50)) &&
+        (!affected.hasAny(['fotoKontak']) || ('fotoKontak' in data && isValidNullableString(data.fotoKontak, 2048))) &&
+        (!affected.hasAny(['size']) || ('size' in data && data.size is string && data.size.size() <= 50)) &&
+        (!affected.hasAny(['lokasi']) || ('lokasi' in data && isValidLokasiMap(data.lokasi))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isValidContactCallLog(data) {
+      return data.keys().hasOnly(['targetPhone', 'callerName', 'callerEmail', 'timestamp']) &&
+        data.keys().hasAll(['targetPhone', 'callerName', 'callerEmail', 'timestamp']) &&
+        data.targetPhone is string && data.targetPhone.size() > 0 && data.targetPhone.size() <= 50 &&
+        data.callerName is string && data.callerName.size() <= 150 &&
+        data.callerEmail is string && data.callerEmail == getUserEmail() && data.callerEmail.size() <= 254 &&
+        isServerTimestamp(data.timestamp);
+    }
+
+    function isLeaveOwner(data) {
+      return data.email == getUserEmail() ||
+        data.userId == getUserEmail() ||
+        data.userId == request.auth.uid;
+    }
+
+    function isLeaveLockedStatus(status) {
+      return status in ['approved', 'diterima', 'dikonfirmasi'];
+    }
+
+    function isValidLeaveCreate(data) {
+      return data.keys().hasOnly([
+          'idKaryawan', 'namaKaryawan', 'email', 'userId',
+          'tipeIzin', 'startDate', 'endDate', 'durasiHari',
+          'keterangan', 'fileId', 'fileName', 'attachmentUrl',
+          'status', 'createdAt'
+        ]) &&
+        data.keys().hasAll([
+          'email', 'userId', 'tipeIzin', 'startDate', 'endDate',
+          'durasiHari', 'keterangan', 'status', 'createdAt'
+        ]) &&
+        data.email is string && data.email == getUserEmail() && data.email.size() <= 254 &&
+        data.userId is string && data.userId == request.auth.uid && data.userId.size() <= 150 &&
+        (!('idKaryawan' in data) || isValidNullableString(data.idKaryawan, 150)) &&
+        (!('namaKaryawan' in data) || isValidNullableString(data.namaKaryawan, 150)) &&
+        data.tipeIzin is string && data.tipeIzin.size() > 0 && data.tipeIzin.size() <= 100 &&
+        isValidDateOrTimestamp(data.startDate) &&
+        isValidDateOrTimestamp(data.endDate) &&
+        data.durasiHari is int && data.durasiHari >= 1 && data.durasiHari <= 365 &&
+        data.keterangan is string && data.keterangan.size() <= 2000 &&
+        (!('fileId' in data) || isValidNullableString(data.fileId, 256)) &&
+        (!('fileName' in data) || isValidNullableString(data.fileName, 256)) &&
+        (!('attachmentUrl' in data) || isValidNullableString(data.attachmentUrl, 2048)) &&
+        data.status in ['created', 'pending'] &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    function isValidLeaveOwnerUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      let prevStatus = prev.get('status', '');
+      return !isLeaveLockedStatus(prevStatus) &&
+        affected.hasOnly([
+          'tipeIzin', 'startDate', 'endDate', 'durasiHari',
+          'keterangan', 'fileId', 'fileName', 'attachmentUrl',
+          'status', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['status']) || (
+          'status' in data &&
+          data.status is string &&
+          (data.status == prevStatus || data.status == 'created')
+        )) &&
+        (!affected.hasAny(['tipeIzin']) || ('tipeIzin' in data && data.tipeIzin is string && data.tipeIzin.size() > 0 && data.tipeIzin.size() <= 100)) &&
+        (!affected.hasAny(['startDate']) || ('startDate' in data && isValidDateOrTimestamp(data.startDate))) &&
+        (!affected.hasAny(['endDate']) || ('endDate' in data && isValidDateOrTimestamp(data.endDate))) &&
+        (!affected.hasAny(['durasiHari']) || ('durasiHari' in data && data.durasiHari is int && data.durasiHari >= 1 && data.durasiHari <= 365)) &&
+        (!affected.hasAny(['keterangan']) || ('keterangan' in data && data.keterangan is string && data.keterangan.size() <= 2000)) &&
+        (!affected.hasAny(['fileId']) || ('fileId' in data && isValidNullableString(data.fileId, 256))) &&
+        (!affected.hasAny(['fileName']) || ('fileName' in data && isValidNullableString(data.fileName, 256))) &&
+        (!affected.hasAny(['attachmentUrl']) || ('attachmentUrl' in data && isValidNullableString(data.attachmentUrl, 2048))) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && (isServerTimestamp(data.updatedAt) || isValidDateOrTimestamp(data.updatedAt))));
+    }
+
+    function isValidLeaveAdminUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly([
+          'status',
+          'approvedByName', 'approvedByEmail', 'approvedById', 'approvedAt',
+          'rejectedByName', 'rejectedByEmail', 'rejectedById', 'rejectedAt',
+          'durasiHari', 'updatedAt'
+        ]) &&
+        (!affected.hasAny(['status']) || (
+          'status' in data &&
+          data.status in ['approved', 'rejected', 'diterima', 'ditolak', 'dikonfirmasi', 'created', 'pending']
+        )) &&
+        (!affected.hasAny(['approvedByName']) || ('approvedByName' in data && data.approvedByName is string && data.approvedByName.size() <= 150)) &&
+        (!affected.hasAny(['approvedByEmail']) || ('approvedByEmail' in data && data.approvedByEmail is string && data.approvedByEmail == getUserEmail() && data.approvedByEmail.size() <= 254)) &&
+        (!affected.hasAny(['approvedById']) || ('approvedById' in data && data.approvedById is string && data.approvedById.size() <= 150)) &&
+        (!affected.hasAny(['approvedAt']) || ('approvedAt' in data && isValidDateOrTimestamp(data.approvedAt))) &&
+        (!affected.hasAny(['rejectedByName']) || ('rejectedByName' in data && data.rejectedByName is string && data.rejectedByName.size() <= 150)) &&
+        (!affected.hasAny(['rejectedByEmail']) || ('rejectedByEmail' in data && data.rejectedByEmail is string && data.rejectedByEmail == getUserEmail() && data.rejectedByEmail.size() <= 254)) &&
+        (!affected.hasAny(['rejectedById']) || ('rejectedById' in data && data.rejectedById is string && data.rejectedById.size() <= 150)) &&
+        (!affected.hasAny(['rejectedAt']) || ('rejectedAt' in data && isValidDateOrTimestamp(data.rejectedAt))) &&
+        (!affected.hasAny(['durasiHari']) || ('durasiHari' in data && data.durasiHari is int && data.durasiHari >= 1 && data.durasiHari <= 365)) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isValidEmployeeQuotaCreate(data) {
+      return data.keys().size() > 0 &&
+        data.keys().hasOnly(['leaveBalance', 'shiftQuota', 'gaji', 'updatedAt']) &&
+        (!('leaveBalance' in data) || (data.leaveBalance is int && data.leaveBalance >= 0 && data.leaveBalance <= 100000)) &&
+        (!('shiftQuota' in data) || (data.shiftQuota is int && data.shiftQuota >= 0 && data.shiftQuota <= 100000)) &&
+        (!('gaji' in data) || (data.gaji is int && data.gaji >= 0 && data.gaji <= 999999999999)) &&
+        (!('updatedAt' in data) || isServerTimestamp(data.updatedAt));
+    }
+
+    function isValidEmployeeQuotaUpdate(data, prev) {
+      let affected = data.diff(prev).affectedKeys();
+      return affected.hasOnly(['leaveBalance', 'shiftQuota', 'gaji', 'updatedAt']) &&
+        (!affected.hasAny(['leaveBalance']) || ('leaveBalance' in data && data.leaveBalance is int && data.leaveBalance >= 0 && data.leaveBalance <= 100000)) &&
+        (!affected.hasAny(['shiftQuota']) || ('shiftQuota' in data && data.shiftQuota is int && data.shiftQuota >= 0 && data.shiftQuota <= 100000)) &&
+        (!affected.hasAny(['gaji']) || ('gaji' in data && data.gaji is int && data.gaji >= 0 && data.gaji <= 999999999999)) &&
+        (!affected.hasAny(['updatedAt']) || ('updatedAt' in data && isServerTimestamp(data.updatedAt)));
+    }
+
+    function isValidCompanyLog(data) {
+      return data.keys().hasOnly(['actorName', 'actorEmail', 'action', 'target', 'description', 'createdAt']) &&
+        data.keys().hasAll(['actorName', 'actorEmail', 'action', 'target', 'description', 'createdAt']) &&
+        data.actorName is string && data.actorName.size() <= 150 &&
+        data.actorEmail is string && data.actorEmail == getUserEmail() && data.actorEmail.size() <= 254 &&
+        data.action is string && data.action.size() > 0 && data.action.size() <= 100 &&
+        data.target is string && data.target.size() <= 200 &&
+        data.description is string && data.description.size() <= 1000 &&
+        isValidDateOrTimestamp(data.createdAt);
+    }
+
+    match /users/{email} {
+      allow read: if isAuthenticated() && (getUserEmail() == email || request.auth.uid == email);
+      allow write: if false;
+
+      match /notifications/{notifId} {
+        allow read: if isAuthenticated() && getUserEmail() == email;
+        allow update: if isAuthenticated() &&
+          getUserEmail() == email &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['isRead', 'readAt']);
+        allow create, delete: if false;
+      }
+
+      match /saved_contacts/{contactId} {
+        allow read: if isAuthenticated() && getUserEmail() == email;
+        allow update: if isAuthenticated() &&
+          getUserEmail() == email &&
+          isValidSavedContactUpdate(request.resource.data, resource.data);
+        allow create, delete: if false;
+      }
+    }
+
+    match /contact_call_logs/{logId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+        isValidContactCallLog(request.resource.data);
+      allow update, delete: if false;
     }
 
     match /companies/{companyId} {
-      allow read: if isDemoCompany(companyId) || request.auth != null;
-      allow write: if isDemoCompany(companyId) || isAdmin();
+      allow read: if isCompanyMember(companyId);
+      allow write: if false;
 
-      match /files/{fileId} {
-        allow read: if isDemoCompany(companyId) || request.auth != null;
-        allow write: if isDemoCompany(companyId) || isAdmin();
+      match /shifts/{shiftId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if isCompanyAdmin(companyId);
       }
 
-      match /logs/{logId} {
-        allow read: if isDemoCompany(companyId) || request.auth != null;
+      match /schedules/{scheduleId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if isCompanyAdmin(companyId);
+      }
+
+      match /employees/{employeeEmail} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyAdmin(companyId) &&
+          isValidEmployeeQuotaCreate(request.resource.data);
+        allow update: if isCompanyAdmin(companyId) &&
+          isValidEmployeeQuotaUpdate(request.resource.data, resource.data);
+        allow delete: if false;
+      }
+
+      match /absensi/{attendanceId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            resource.data.idKaryawan == getUserEmail() ||
+            resource.data.idKaryawan == request.auth.uid
+          ));
+        allow write: if false;
+      }
+
+      match /overtimes/{overtimeId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            resource.data.idKaryawan == getUserEmail() ||
+            resource.data.idKaryawan == request.auth.uid
+          ));
+        allow write: if false;
       }
 
       match /leaves/{leaveId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && isLeaveOwner(resource.data));
+        allow create: if isCompanyMember(companyId) &&
+          isValidLeaveCreate(request.resource.data);
+        allow update: if (
+            isCompanyAdmin(companyId) &&
+            isValidLeaveAdminUpdate(request.resource.data, resource.data)
+          ) || (
+            isCompanyMember(companyId) &&
+            isLeaveOwner(resource.data) &&
+            isValidLeaveOwnerUpdate(request.resource.data, resource.data)
+          );
+        allow delete: if isCompanyMember(companyId) &&
+          isLeaveOwner(resource.data) &&
+          !isLeaveLockedStatus(resource.data.get('status', ''));
+      }
+
+      match /reimbursements/{reimburseId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && resource.data.userId == getUserEmail());
+        allow write: if false;
+      }
+
+      match /projects/{projectId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
       }
 
       match /tasks/{taskId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
+
+        match /submissions/{submissionId} {
+          allow read: if isCompanyMember(companyId);
+          allow write: if false;
+        }
+
+        match /events/{eventId} {
+          allow read: if isCompanyMember(companyId);
+          allow write: if false;
+        }
       }
 
-      match /faceid/{faceId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+      match /point_ledger/{entryId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            isProjectPic(companyId, resource.data.projectId)
+          ));
+        allow write: if false;
       }
 
-      match /reimbursements/{reimbursementId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+      match /performance_monthly/{summaryId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && resource.data.employeeEmail == getUserEmail());
+        allow write: if false;
+      }
+
+      match /project_performance/{summaryId} {
+        allow read: if isCompanyAdmin(companyId) ||
+          (isCompanyMember(companyId) && (
+            resource.data.employeeEmail == getUserEmail() ||
+            isProjectPic(companyId, resource.data.projectId)
+          ));
+        allow write: if false;
+      }
+
+      match /logs/{logId} {
+        allow read: if isCompanyAdmin(companyId);
+        allow create: if isCompanyMember(companyId) &&
+          isValidCompanyLog(request.resource.data);
+        allow update, delete: if false;
+      }
+
+      match /files/{fileId} {
+        allow read: if isCompanyMember(companyId);
+        allow write: if false;
       }
 
       match /messages/{messageId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read, create: if isCompanyMember(companyId);
+        allow update, delete: if isCompanyAdmin(companyId);
       }
 
-      match /typing_status/{userId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
-      }
-
-      match /online_users/{userId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
-      }
-
-      match /pinned_info/{docId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
-      }
-
-      match /subscriptions/{subscriptionId} {
-        allow read: if isDemoCompany(companyId) || request.auth != null;
-        allow write: if isAdmin();
-      }
+      // ============================================================
+      // VLinked Device Monitoring & Intelligence Pipeline
+      // ============================================================
 
       match /device_monitoring/{deviceId} {
-        allow read: if isDemoCompany(companyId)
-          || isAdmin()
-          || belongsToCompany(companyId);
-
-        allow create, update: if isDemoCompany(companyId)
-          || isAdmin()
-          || (
-            belongsToCompany(companyId)
-            && request.resource.data.companyId == companyId
-            && request.resource.data.userId == request.auth.uid
-          );
-
-        allow delete: if isAdmin();
+        allow read: if isCompanyMember(companyId);
+        allow create, update: if isOwnTelemetryWrite(companyId);
+        allow delete: if isCompanyAdmin(companyId);
 
         match /live_metrics/{metricId} {
-          allow read: if isDemoCompany(companyId)
-            || isAdmin()
-            || belongsToCompany(companyId);
-
-          allow create: if isDemoCompany(companyId)
-            || isAdmin()
-            || belongsToCompany(companyId);
-
-          allow update, delete: if isAdmin();
+          allow read, create: if isCompanyMember(companyId);
+          allow update, delete: if isCompanyAdmin(companyId);
         }
 
-        // Legacy activity_sessions subcollection (kept for backwards-compat
-        // with older agent builds; new agents write to device_sessions root).
         match /activity_sessions/{sessionId} {
-          allow read: if isDemoCompany(companyId)
-            || isAdmin()
-            || belongsToCompany(companyId);
-
-          allow create, update: if isDemoCompany(companyId)
-            || isAdmin()
-            || belongsToCompany(companyId);
-
-          allow delete: if isAdmin();
+          allow read, create, update: if isCompanyMember(companyId);
+          allow delete: if isCompanyAdmin(companyId);
         }
       }
 
-      // ============================================================
-      // VORCE Intelligence Pipeline (Electron agent v2+)
-      // Uses the same auth pattern as `leaves`, `tasks`, `messages`,
-      // etc. — any authenticated user can read/write within their
-      // company tree. Stricter checks (belongsToCompany + companyId
-      // match) were dropped because the existing `users/{userId}`
-      // documents are keyed by uid in this project, while the
-      // belongsToCompany() helper looks them up by email — causing
-      // false negatives on otherwise-valid writes.
-      // Documented at services/intelligence/README.md
-      // ============================================================
-
-      // Realtime presence — overwritten cheap doc, ~1 write/20s/device.
       match /live_presence/{deviceId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create, update: if isOwnTelemetryWrite(companyId);
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Finalized sessions — one write per session end.
       match /device_sessions/{sessionId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Compressed analytics snapshots — every ~20 minutes.
-      match /analytics_snapshots/{snapshotId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
-      }
-
-      // Anomaly events — event-only with cooldown.
-      match /anomaly_events/{eventId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
-      }
-
-      // Compact activity feed — mirror of finalized sessions.
       match /activity_timeline/{entryId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isCompanyMember(companyId) &&
+          request.resource.data.userId == request.auth.uid;
+        allow update: if isCompanyMember(companyId) &&
+          request.resource.data.userId == request.auth.uid &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Per-user rolling behavior profile — increment counters on session end.
+      match /analytics_snapshots/{snapshotId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
+      }
+
       match /employee_behavior/{userId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create, update: if isOwnTelemetryWrite(companyId) &&
+          userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Daily incremental aggregate — docId: {userId}_{YYYYMMDD}
       match /employee_behavior_daily/{dailyId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Weekly incremental aggregate — docId: {userId}_{YYYY_Www}
       match /employee_behavior_weekly/{weeklyId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Monthly incremental aggregate — docId: {userId}_{YYYY_MM}
       match /employee_behavior_monthly/{monthlyId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
 
-      // Final stats summary from Electron agent — written only on app close/stop.
-      // docId: {userId}_{deviceId}_{YYYY-MM-DD}
       match /stats_summaries/{summaryId} {
-        allow read, write: if isDemoCompany(companyId) || request.auth != null;
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
       }
-    }
 
-    match /users/{userId} {
-      allow read: if true;
-      allow write: if request.auth != null;
-    }
-
-    match /super_admins/{email} {
-      allow read, write: if isAdmin();
-    }
-
-    match /super_admin_logs/{logId} {
-      allow read, write: if isAdmin();
-    }
-
-    match /mail/{mailId} {
-      allow read, write: if isAdmin();
-    }
-
-    match /employee_location_log/{logId} {
-      allow read, write: if true;
-    }
-
-    match /employee_location/{docId} {
-      allow read, write: if true;
+      match /anomaly_events/{eventId} {
+        allow read: if isCompanyMember(companyId);
+        allow create: if isOwnTelemetryWrite(companyId);
+        allow update: if isOwnTelemetryWrite(companyId) &&
+          resource.data.userId == request.auth.uid;
+        allow delete: if isCompanyAdmin(companyId);
+      }
     }
   }
 }

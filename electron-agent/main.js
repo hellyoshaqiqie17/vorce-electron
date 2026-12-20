@@ -1183,7 +1183,7 @@ function setupIpc() {
       if (!state?.deviceId || !state?.binding?.companyId) {
         return { ok: false, error: "Device belum teregistrasi." };
       }
-      const { getDoc } = require("firebase/firestore");
+      const { getDoc } = require("firebase/firestore/lite");
       const monitoringStore = require("./services/firestoreMonitoringStore");
       const docRef = monitoringStore.getDeviceRef(state.binding.companyId, state.deviceId);
       const snap = await getDoc(docRef);
